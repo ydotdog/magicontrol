@@ -105,6 +105,9 @@ final class Hub {
 
     func lastFrame(_ id: String) -> Frame? { lastFrames[id] }
 
+    /// Forget a target's cached frame (e.g. its stream restarted) so nobody is shown a stale picture.
+    func dropFrame(_ id: String) { hubQueue.async { self.lastFrames[id] = nil } }
+
     // MARK: sessions
 
     func register(_ s: ClientSession) {

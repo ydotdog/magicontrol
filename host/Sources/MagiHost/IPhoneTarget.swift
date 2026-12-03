@@ -43,6 +43,9 @@ final class IPhoneTarget: Target {
     private var inputBusy = false
     private var lastFrameAt = Date.distantPast
     private var healthFailures = 0
+    /// True once a WDA session is up. Gates streaming (the status string is updated asynchronously,
+    /// so checking it right after connecting raced and left the stream off after every restart).
+    private var sessionReady = false
 
     var enabled: Bool
 
@@ -247,6 +250,7 @@ final class IPhoneTarget: Target {
     }
 
     private func connect(_ url: URL) {
+        sessionReady = false
         let client = WDAClient(base: url)
         wda = client
         let isLocal = url.host == "127.0.0.1"
@@ -259,6 +263,7 @@ final class IPhoneTarget: Target {
                 let s = try await client.windowSize()
                 hubQueue.async {
                     self.size = s
+                    self.sessionReady = true
                     self.set("idle", self.record.transport == "wired" ? "数据线连接" : "无线连接")
                     self.applyStream()
                     self.startSizeTimer()
@@ -289,6 +294,8 @@ final class IPhoneTarget: Target {
                     hubQueue.async {
                         self.healthFailures = 0
                         if s != self.size { self.size = s; Hub.shared.targetChanged() }
+                        // Self-heal: someone is watching but no stream is running.
+                        if self.demand != .none, self.reader == nil, self.mjpegFailures == 0 { self.applyStream() }
                         if self.status != "idle" { self.set("idle", self.record.transport == "wired" ? "数据线连接" : "无线连接") }
                     }
                 } else {
@@ -310,6 +317,8 @@ final class IPhoneTarget: Target {
         runner = nil
         launching = false
         inputQueue.removeAll()
+        sessionReady = false
+        Hub.shared.dropFrame(id)
         teardownStream()
         wda = nil
         sizeTimer?.cancel(); sizeTimer = nil
@@ -326,6 +335,8 @@ final class IPhoneTarget: Target {
     func shutdown() {
         stopped = true
         inputQueue.removeAll()
+        sessionReady = false
+        Hub.shared.dropFrame(id)
         teardownStream()
         sizeTimer?.cancel(); sizeTimer = nil
         runner?.terminate(); runner = nil
@@ -344,7 +355,7 @@ final class IPhoneTarget: Target {
     }
 
     private func applyStream() {
-        guard let client = wda, status == "idle" || status == "offline" else { return }
+        guard let client = wda, sessionReady else { return }
         if demand == .none { teardownStream(); return }
         let (fps, scale, jq): (Int, Int, Int)
         switch (demand, quality) {

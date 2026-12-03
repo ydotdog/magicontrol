@@ -21,6 +21,7 @@ struct ControlView: View {
             Color.black.ignoresSafeArea()
             RemoteScreenView(target: info, connection: connection, controller: controller)
                 .ignoresSafeArea()
+                .opacity(controller.hasFrame && info.status == "idle" ? 1 : 0.35)
 
             if info.status != "idle" || !controller.hasFrame {
                 statusOverlay
@@ -47,6 +48,10 @@ struct ControlView: View {
         .persistentSystemOverlays(.hidden)
         .onAppear { connection.subscribe(info.id, mode: "live", quality: quality) }
         .onDisappear { connection.subscribe(info.id, mode: "thumb") }
+        .onChange(of: info.status) { _, s in
+            // Device restarted / dropped: whatever is on screen is now stale until a new frame arrives.
+            if s != "idle" { controller.hasFrame = false }
+        }
         .onChange(of: qualityRaw) { _, _ in connection.subscribe(info.id, mode: "live", quality: quality) }
         .sheet(isPresented: $showPassword) {
             PasswordSheet { text, pressReturn in

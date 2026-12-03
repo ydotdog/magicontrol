@@ -124,7 +124,8 @@ final class RemoteScreenUIView: UIView, UIScrollViewDelegate, UIGestureRecognize
     private func show(_ img: UIImage, countFrame: Bool = true) {
         imageView.image = img
         if countFrame { frameCount += 1 }
-        if controller?.hasFrame == false { controller?.hasFrame = true }
+        // Only a live frame proves the picture is current; a cached thumbnail may be stale.
+        if countFrame, controller?.hasFrame == false { controller?.hasFrame = true }
         if img.size != imageSize {
             imageSize = img.size
             setNeedsLayout()
