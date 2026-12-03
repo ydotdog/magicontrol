@@ -11,12 +11,26 @@ struct HomeView: View {
     @AppStorage("tab") private var tabRaw = HomeTab.computers.rawValue
     @State private var open: RemoteTarget?
     @State private var showHosts = false
+    @State private var selfTapped = false
     @Environment(\.scenePhase) private var scenePhase
 
     private var tab: HomeTab { HomeTab(rawValue: tabRaw) ?? .computers }
 
     private var visible: [RemoteTarget] {
-        store.allTargets.filter { tab == .computers ? $0.info.isMac : !$0.info.isMac }
+        let list = store.allTargets.filter { tab == .computers ? $0.info.isMac : !$0.info.isMac }
+        // This phone goes last.
+        return list.filter { !isSelf($0) } + list.filter { isSelf($0) }
+    }
+
+    /// Is this card the phone you're holding? Matched by LAN address (exact), else by model when
+    /// only one phone of this model is listed.
+    private func isSelf(_ t: RemoteTarget) -> Bool {
+        guard !t.info.isMac else { return false }
+        if let ip = t.info.lanIP, let mine = store.connection(for: t)?.peerIP {
+            if ip == mine { return true }
+        }
+        guard let pt = t.info.productType, pt == DeviceIdentity.productType else { return false }
+        return store.allTargets.filter { $0.info.productType == pt }.count == 1
     }
 
     var body: some View {
@@ -45,6 +59,11 @@ struct HomeView: View {
             }
         }
         .sheet(isPresented: $showHosts) { HostsView().environmentObject(store) }
+        .alert("这是你正在用的这台手机", isPresented: $selfTapped) {
+            Button("好") {}
+        } message: {
+            Text("手机不能控制自己。它出现在列表里，是为了让别的手机（或另一台电脑上的 App）能控制它。不需要的话可以长按卡片暂停，省电。")
+        }
         .onAppear(perform: subscribeThumbs)
         .onChange(of: store.allTargets.map(\.id)) { _, _ in subscribeThumbs() }
         .onChange(of: scenePhase) { _, phase in
@@ -143,11 +162,11 @@ struct HomeView: View {
             } else {
                 LazyVGrid(columns: columns, spacing: 16) {
                     ForEach(visible) { t in
-                        Button { open = t } label: {
+                        Button { if isSelf(t) { selfTapped = true } else { open = t } } label: {
                             if t.info.isMac {
                                 MacCard(target: t, image: store.connection(for: t)?.thumbs[t.info.id])
                             } else {
-                                PhoneCard(target: t, image: store.connection(for: t)?.thumbs[t.info.id])
+                                PhoneCard(target: t, image: store.connection(for: t)?.thumbs[t.info.id], isSelf: isSelf(t))
                             }
                         }
                         .buttonStyle(.plain)
@@ -282,6 +301,7 @@ struct MacCard: View {
 struct PhoneCard: View {
     let target: RemoteTarget
     let image: UIImage?
+    var isSelf = false
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             Thumb(image: image, aspect: target.info.aspect, dim: target.info.status != "idle")
@@ -290,8 +310,18 @@ struct PhoneCard: View {
                 }
                 .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Color.white.opacity(0.1)))
+                .overlay(alignment: .topLeading) {
+                    if isSelf {
+                        Text("本机")
+                            .font(.system(size: 10, weight: .bold))
+                            .padding(.horizontal, 7).padding(.vertical, 3)
+                            .background(Color(red: 0.45, green: 0.32, blue: 0.95), in: Capsule())
+                            .padding(7)
+                    }
+                }
+                .opacity(isSelf ? 0.55 : 1)
             Text(target.info.name).font(.system(size: 12, weight: .semibold)).lineLimit(1)
-            Text("真机 · \(target.hostName)").font(.system(size: 10)).foregroundStyle(.white.opacity(0.5)).lineLimit(1)
+            Text(isSelf ? "本机 · 不能控制自己" : "真机 · \(target.hostName)").font(.system(size: 10)).foregroundStyle(.white.opacity(0.5)).lineLimit(1)
         }
     }
 }

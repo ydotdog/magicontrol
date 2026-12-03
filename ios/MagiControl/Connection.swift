@@ -34,6 +34,8 @@ struct TargetInfo: Codable, Identifiable, Equatable {
     var width: Double
     var height: Double
     var connection: String
+    var productType: String?
+    var lanIP: String?
 
     var isMac: Bool { kind == "mac" }
     var aspect: CGFloat { width > 0 && height > 0 ? CGFloat(width / height) : (isMac ? 1.6 : 0.46) }
@@ -62,6 +64,8 @@ final class HostConnection: ObservableObject {
     @Published private(set) var targets: [TargetInfo] = []
     @Published private(set) var thumbs: [String: UIImage] = [:]
     @Published private(set) var rttMs: Int?
+    /// This phone's address as the host sees it.
+    @Published private(set) var peerIP: String?
 
     var onHostUpdated: ((SavedHost) -> Void)?
 
@@ -152,6 +156,7 @@ final class HostConnection: ObservableObject {
                 return true // don't try other addresses with a bad token
             }
             guard obj["t"] as? String == "welcome" else { t.cancel(); return false }
+            peerIP = (obj["you"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         } catch {
             t.cancel()
             return false

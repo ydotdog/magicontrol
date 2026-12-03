@@ -7,6 +7,7 @@ struct DeviceRecord: Equatable {
     var transport: String   // wired | localNetwork
     var reachable: Bool
     var tunnelIP: String? = nil   // CoreDevice tunnel address (IPv6), reachable wired or wireless
+    var productType: String? = nil
 
     /// Equality ignoring the tunnel address (which churns as tunnels come and go).
     func sameDevice(_ o: DeviceRecord) -> Bool {
@@ -60,7 +61,8 @@ final class IPhoneTarget: Target {
     var info: TargetInfo {
         TargetInfo(id: id, kind: "iphone", name: record.name, model: record.model,
                    status: status, detail: detail, width: size.width, height: size.height,
-                   connection: record.transport == "wired" ? "wired" : "wifi")
+                   connection: record.transport == "wired" ? "wired" : "wifi",
+                   productType: record.productType, lanIP: WDABuild.lastKnownIP[record.udid])
     }
 
     private func set(_ s: String, _ d: String) {
@@ -474,6 +476,22 @@ final class IPhoneTarget: Target {
             let ms = (e["ms"] as? NSNumber)?.intValue ?? 200
             let hold = (e["hold"] as? NSNumber)?.intValue ?? 0
             enqueue("swipe") { try await $0.swipe(from: a, to: b, durationMs: ms, holdMs: hold) }
+        case "unlockCode":
+            // Wake → bring up the passcode pad → type the code. The pad itself is invisible in the
+            // stream (iOS blanks secure UI from screen capture), so do it in one go.
+            guard let code = e["s"] as? String, !code.isEmpty else { return }
+            enqueue("text") { c in
+                guard await c.isLocked() else { return }
+                _ = try? await c.unlock()
+                try? await Task.sleep(nanoseconds: 900_000_000)
+                if await c.isLocked() {
+                    let w = self.size.width, h = self.size.height
+                    // Swipe up from the bottom edge to reveal the passcode pad (Face ID iPhones).
+                    _ = try? await c.swipe(from: CGPoint(x: w / 2, y: h - 2), to: CGPoint(x: w / 2, y: h * 0.4), durationMs: 250)
+                    try? await Task.sleep(nanoseconds: 700_000_000)
+                }
+                try await c.type(code)
+            }
         case "text":
             guard let s = e["s"] as? String, !s.isEmpty else { return }
             enqueue("text") { try await $0.type(s) }
@@ -523,7 +541,11 @@ final class IPhoneTarget: Target {
 }
 
 enum WDABuild {
-    static var lastKnownIP: [String: String] = [:]
+    /// Persisted so a phone can still recognise itself after the host restarts.
+    static var lastKnownIP: [String: String] {
+        get { UserDefaults.standard.dictionary(forKey: "lastKnownIP") as? [String: String] ?? [:] }
+        set { UserDefaults.standard.set(newValue, forKey: "lastKnownIP") }
+    }
 
     /// Kill WDA runners / proxies left behind by a previous MagiHost instance.
     static func killOrphans() {

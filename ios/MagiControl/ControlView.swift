@@ -8,6 +8,7 @@ struct ControlView: View {
     @StateObject private var controller = RemoteController()
     @AppStorage("quality") private var qualityRaw = StreamQuality.balanced.rawValue
     @State private var showPassword = false
+    @State private var showUnlock = false
     @State private var toast: String?
     @State private var shooting = false
 
@@ -53,6 +54,13 @@ struct ControlView: View {
             if s != "idle" { controller.hasFrame = false }
         }
         .onChange(of: qualityRaw) { _, _ in connection.subscribe(info.id, mode: "live", quality: quality) }
+        .sheet(isPresented: $showUnlock) {
+            UnlockSheet(target: info) { code in
+                connection.input(info.id, ["k": "unlockCode", "s": code])
+                showToast("正在解锁…")
+            }
+            .presentationDetents([.medium])
+        }
         .sheet(isPresented: $showPassword) {
             PasswordSheet { text, pressReturn in
                 connection.input(info.id, ["k": "text", "s": text])
@@ -173,13 +181,14 @@ struct ControlView: View {
     @ViewBuilder private var phoneButtons: some View {
         BarButton(system: "circle.circle") { key("home") }
         BarButton(system: "square.stack") { key("appswitcher") }
+        BarButton(system: "lock.open") { showUnlock = true }
         Menu {
             Button("控制中心", systemImage: "switch.2") { key("controlcenter") }
             Button("通知中心", systemImage: "bell") { key("notifications") }
             Button("音量 +", systemImage: "speaker.plus") { key("volup") }
             Button("音量 −", systemImage: "speaker.minus") { key("voldown") }
             Button("锁屏", systemImage: "lock") { key("lock") }
-            Button("点亮/解锁", systemImage: "lock.open") { key("unlock") }
+            Button("点亮屏幕", systemImage: "sun.max") { key("unlock") }
         } label: {
             Image(systemName: "ellipsis.circle").font(.system(size: 17, weight: .medium)).frame(width: 40, height: 36)
         }

@@ -17,6 +17,7 @@
     <key>CFBundleURLSchemes</key><array><string>magicontrol</string></array>
   </dict></array>
   <key>LSRequiresIPhoneOS</key><true/>
+  <key>NSFaceIDUsageDescription</key><string>用面容 ID 保护你保存的远程 iPhone 锁屏密码。</string>
   <key>NSPhotoLibraryAddUsageDescription</key><string>把远程设备的截图保存到相册。</string>
   <key>NSLocalNetworkUsageDescription</key><string>MagiControl 需要访问局域网来连接你 Mac 上的 MagiHost。</string>
   <key>NSBonjourServices</key><array><string>_magicontrol._tcp</string></array>

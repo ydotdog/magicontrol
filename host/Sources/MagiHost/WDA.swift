@@ -141,6 +141,10 @@ final class WDAClient {
         try await sessionCall("POST", "/wda/pressButton", ["name": name])
     }
 
+    func isLocked() async -> Bool {
+        ((try? await request("GET", "/wda/locked", timeout: 5)) as? Bool) ?? false
+    }
+
     func home() async throws { try await request("POST", "/wda/homescreen", [String: Any]()) }
     func lock() async throws { try await request("POST", "/wda/lock", [String: Any]()) }
     func unlock() async throws { try await request("POST", "/wda/unlock", [String: Any]()) }

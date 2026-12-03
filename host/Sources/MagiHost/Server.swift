@@ -112,7 +112,12 @@ final class ClientSession {
             }
             authed = true
             Hub.shared.register(self)
-            sendJSON(["t": "welcome", "host": Host.current().localizedName ?? "Mac", "version": 1])
+            var you = ""
+            if case .hostPort(let h, _) = conn.endpoint {
+                you = "\(h)".components(separatedBy: "%").first ?? ""
+            }
+            // "you" = the client's address as seen here; a phone uses it to spot itself in the list.
+            sendJSON(["t": "welcome", "host": Host.current().localizedName ?? "Mac", "version": 1, "you": you])
             sendTargets(Hub.shared.targetInfos())
             return
         }

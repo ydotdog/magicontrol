@@ -22,6 +22,8 @@ struct TargetInfo: Codable, Equatable {
     var width: Double           // logical size (points) of the remote screen
     var height: Double
     var connection: String      // "local" | "wired" | "wifi"
+    var productType: String? = nil   // e.g. "iPhone18,4" — lets a phone recognise itself in the list
+    var lanIP: String? = nil         // last LAN address WDA reported for this device
 }
 
 struct Frame {

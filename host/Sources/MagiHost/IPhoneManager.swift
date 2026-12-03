@@ -70,7 +70,8 @@ final class IPhoneManager {
                 model: hw["marketingName"] as? String ?? (hw["productType"] as? String ?? "iPhone"),
                 transport: cp["transportType"] as? String ?? "localNetwork",
                 reachable: tunnel != "unavailable",
-                tunnelIP: tunnel == "connected" ? cp["tunnelIPAddress"] as? String : nil))
+                tunnelIP: tunnel == "connected" ? cp["tunnelIPAddress"] as? String : nil,
+                productType: hw["productType"] as? String))
         }
         return records
     }
