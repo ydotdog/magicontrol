@@ -141,6 +141,16 @@ final class ClientSession {
             guard let id = obj["target"] as? String, let action = obj["action"] as? String,
                   let t = Hub.shared.targets[id] else { return }
             t.control(action)
+        case "shot":
+            guard let id = obj["target"] as? String, let t = Hub.shared.targets[id] else { return }
+            let req = obj["req"] ?? 0
+            t.screenshot { data, err in
+                hubQueue.async {
+                    var msg: [String: Any] = ["t": "shot", "target": id, "req": req]
+                    if let data { msg["data"] = data.base64EncodedString() } else { msg["error"] = err ?? "截屏失败" }
+                    self.sendJSON(msg)
+                }
+            }
         default:
             break
         }

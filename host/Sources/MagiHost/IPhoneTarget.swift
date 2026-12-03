@@ -38,7 +38,11 @@ final class IPhoneTarget: Target {
     private var stopped = false
     private var launching = false
     private var sizeTimer: DispatchSourceTimer?
-    private var inputChain: Task<Void, Never>?
+    private struct PendingInput { let kind: String; let at: Date; let work: (WDAClient) async throws -> Void }
+    private var inputQueue: [PendingInput] = []
+    private var inputBusy = false
+    private var lastFrameAt = Date.distantPast
+    private var healthFailures = 0
 
     var enabled: Bool
 
@@ -276,15 +280,24 @@ final class IPhoneTarget: Target {
         let t = DispatchSource.makeTimerSource(queue: hubQueue)
         t.schedule(deadline: .now() + 5, repeating: 5)
         t.setEventHandler { [weak self] in
-            guard let self, let client = self.wda else { return }
+            // WDA runs commands one at a time on the phone's main thread, so a probe sent while a
+            // gesture is running just waits. Don't treat that (or a live picture) as "not responding".
+            guard let self, let client = self.wda, !self.inputBusy else { return }
+            let streaming = Date().timeIntervalSince(self.lastFrameAt) < 4
             Task {
                 if let s = try? await client.windowSize() {
                     hubQueue.async {
+                        self.healthFailures = 0
                         if s != self.size { self.size = s; Hub.shared.targetChanged() }
                         if self.status != "idle" { self.set("idle", self.record.transport == "wired" ? "数据线连接" : "无线连接") }
                     }
                 } else {
-                    self.set("offline", "WDA 无响应（iPhone 可能已锁屏或断网）")
+                    hubQueue.async {
+                        self.healthFailures += 1
+                        if !streaming && !self.inputBusy && self.healthFailures >= 2 {
+                            self.set("offline", "WDA 无响应（iPhone 可能已锁屏或断网）")
+                        }
+                    }
                 }
             }
         }
@@ -296,6 +309,7 @@ final class IPhoneTarget: Target {
         Log.info("[\(record.name)] xcodebuild exited \(code)")
         runner = nil
         launching = false
+        inputQueue.removeAll()
         teardownStream()
         wda = nil
         sizeTimer?.cancel(); sizeTimer = nil
@@ -311,6 +325,7 @@ final class IPhoneTarget: Target {
 
     func shutdown() {
         stopped = true
+        inputQueue.removeAll()
         teardownStream()
         sizeTimer?.cancel(); sizeTimer = nil
         runner?.terminate(); runner = nil
@@ -355,7 +370,7 @@ final class IPhoneTarget: Target {
         guard let base = mjpegBase else { return }
         let r = MJPEGReader(onFrame: { [weak self] jpeg in
             guard let self else { return }
-            if self.mjpegFailures != 0 { hubQueue.async { self.mjpegFailures = 0 } }
+            hubQueue.async { self.lastFrameAt = Date(); if self.mjpegFailures != 0 { self.mjpegFailures = 0 } }
             Hub.shared.publish(Frame(targetId: self.id, jpeg: jpeg, live: self.currentLive))
         }, onEnd: { [weak self] err in
             hubQueue.async {
@@ -389,13 +404,40 @@ final class IPhoneTarget: Target {
         return CGPoint(x: min(max(x, 0), 1) * size.width, y: min(max(y, 0), 1) * size.height)
     }
 
-    /// Inputs run strictly in order so a tap never overtakes the text typed before it.
-    private func enqueue(_ work: @escaping (WDAClient) async throws -> Void) {
-        guard let client = wda else { return }
-        let prev = inputChain
-        inputChain = Task {
-            await prev?.value
-            do { try await work(client) } catch { Log.info("[\(self.record.name)] input error: \(error)") }
+    /// Inputs run strictly in order so a tap never overtakes the text typed before it — but gestures
+    /// never pile up: a newer swipe replaces one that hasn't started, and stale gestures are dropped.
+    private func enqueue(_ kind: String = "gesture", _ work: @escaping (WDAClient) async throws -> Void) {
+        guard wda != nil else { return }
+        if kind == "swipe", let last = inputQueue.last, last.kind == "swipe" { inputQueue.removeLast() }
+        if inputQueue.count >= 6 { inputQueue.removeAll { $0.kind != "text" } }
+        inputQueue.append(PendingInput(kind: kind, at: Date(), work: work))
+        pumpInput()
+    }
+
+    private func pumpInput() {
+        guard !inputBusy, let client = wda, !inputQueue.isEmpty else { return }
+        let item = inputQueue.removeFirst()
+        if item.kind != "text", Date().timeIntervalSince(item.at) > 2.5 {
+            Log.info("[\(record.name)] dropped stale \(item.kind)")
+            pumpInput(); return
+        }
+        inputBusy = true
+        Task {
+            let t0 = Date()
+            do { try await item.work(client) } catch { Log.info("[\(self.record.name)] \(item.kind) error: \(error)") }
+            let ms = Int(Date().timeIntervalSince(t0) * 1000)
+            hubQueue.async {
+                if ms > 1200 { Log.info("[\(self.record.name)] slow \(item.kind): \(ms)ms") }
+                self.inputBusy = false
+                self.pumpInput()
+            }
+        }
+    }
+
+    func screenshot(_ done: @escaping (Data?, String?) -> Void) {
+        guard let client = wda else { done(nil, "设备未连接"); return }
+        Task {
+            do { done(try await client.screenshot(), nil) } catch { done(nil, "\(error)") }
         }
     }
 
@@ -404,19 +446,26 @@ final class IPhoneTarget: Target {
         switch k {
         case "tap":
             let p = pt(e)
-            enqueue { try await $0.tap(p) }
+            enqueue("tap") { try await $0.tap(p) }
         case "longpress":
             let p = pt(e)
             let dur = (e["dur"] as? NSNumber)?.doubleValue ?? 0.8
             enqueue { try await $0.touchAndHold(p, duration: dur) }
         case "swipe":
-            let a = pt(e, "x1", "y1"), b = pt(e, "x2", "y2")
+            var a = pt(e, "x1", "y1")
+            let b = pt(e, "x2", "y2")
+            // Snap swipes that start near an edge onto the edge, so system edge gestures work:
+            // home indicator (bottom), notification/control center (top), back (left).
+            let w = size.width, h = size.height
+            if a.y > h * 0.95, b.y < a.y - 20 { a.y = h - 2 }
+            else if a.y < h * 0.04, b.y > a.y + 20 { a.y = 2 }
+            if a.x < w * 0.04, b.x > a.x + 20 { a.x = 1 }
             let ms = (e["ms"] as? NSNumber)?.intValue ?? 200
             let hold = (e["hold"] as? NSNumber)?.intValue ?? 0
-            enqueue { try await $0.swipe(from: a, to: b, durationMs: ms, holdMs: hold) }
+            enqueue("swipe") { try await $0.swipe(from: a, to: b, durationMs: ms, holdMs: hold) }
         case "text":
             guard let s = e["s"] as? String, !s.isEmpty else { return }
-            enqueue { try await $0.type(s) }
+            enqueue("text") { try await $0.type(s) }
         case "key":
             let key = e["key"] as? String ?? ""
             let w = size.width, h = size.height
@@ -426,8 +475,8 @@ final class IPhoneTarget: Target {
             case "unlock": enqueue { try await $0.unlock() }
             case "volup": enqueue { try await $0.pressButton("volumeUp") }
             case "voldown": enqueue { try await $0.pressButton("volumeDown") }
-            case "return", "enter": enqueue { try await $0.type("\n") }
-            case "backspace": enqueue { try await $0.type("\u{7F}") }
+            case "return", "enter": enqueue("text") { try await $0.type("\n") }
+            case "backspace": enqueue("text") { try await $0.type("\u{7F}") }
             case "appswitcher":
                 enqueue { try await $0.swipe(from: CGPoint(x: w / 2, y: h - 3), to: CGPoint(x: w / 2, y: h * 0.55), durationMs: 450, holdMs: 0) }
             case "controlcenter":

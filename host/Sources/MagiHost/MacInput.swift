@@ -5,7 +5,8 @@ import Carbon.HIToolbox
 /// Turns phone gestures into CGEvents on the main display.
 /// Coordinates from the phone are normalized (0...1) over the captured display.
 final class MacInput {
-    private let source = CGEventSource(stateID: .hidSystemState)
+    // Private state: synthetic shortcuts (ctrl-up, cmd-tab ...) must not leave modifiers stuck system-wide.
+    private let source = CGEventSource(stateID: .privateState)
     private var lastClickTime = Date.distantPast
     private var lastClickPoint = CGPoint.zero
     private var clickCount = 1
@@ -63,8 +64,13 @@ final class MacInput {
             post(.leftMouseUp, at: cursor, clickState: 1)
             dragging = false
         case "scroll":
+            // Scroll goes to the window under the pointer, so put the pointer under the finger first.
+            if let p = point(e), !dragging, hypot(p.x - cursor.x, p.y - cursor.y) > 1 { post(.mouseMoved, at: p) }
             let dx = Int32((num(e["dx"]) ?? 0).rounded()), dy = Int32((num(e["dy"]) ?? 0).rounded())
+            guard dx != 0 || dy != 0 else { return }
             if let ev = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) {
+                ev.flags = []
+                ev.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
                 ev.post(tap: .cghidEventTap)
             }
         case "text":
@@ -103,6 +109,8 @@ final class MacInput {
     private func post(_ type: CGEventType, at p: CGPoint, clickState: Int = 0, button: CGMouseButton = .left) {
         guard let ev = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: p, mouseButton: button) else { return }
         if clickState > 0 { ev.setIntegerValueField(.mouseEventClickState, value: Int64(clickState)) }
+        // Never inherit modifier state: a ctrl left "held" by an earlier shortcut turns every click into a right-click.
+        ev.flags = []
         ev.post(tap: .cghidEventTap)
     }
 

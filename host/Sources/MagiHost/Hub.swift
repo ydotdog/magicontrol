@@ -39,6 +39,8 @@ protocol Target: AnyObject {
     /// Called on hubQueue. `event` is the decoded JSON body of an input message.
     func handleInput(_ event: [String: Any])
     func control(_ action: String)
+    /// Full-resolution still of the screen (PNG/JPEG data) or an error message.
+    func screenshot(_ done: @escaping (Data?, String?) -> Void)
 }
 
 final class Hub {

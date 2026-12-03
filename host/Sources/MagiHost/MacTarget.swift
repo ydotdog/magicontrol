@@ -168,6 +168,29 @@ final class MacTarget: NSObject, Target, SCStreamOutput, SCStreamDelegate {
         input.handle(e)
     }
 
+    func screenshot(_ done: @escaping (Data?, String?) -> Void) {
+        guard CGPreflightScreenCaptureAccess() else { done(nil, "需要“屏幕录制”权限"); return }
+        Task {
+            do {
+                let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                guard let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() }) ?? content.displays.first else {
+                    done(nil, "找不到显示器"); return
+                }
+                let cfg = SCStreamConfiguration()
+                let scale = CGFloat(NSScreen.main?.backingScaleFactor ?? 2)
+                cfg.width = Int(CGFloat(display.width) * scale)
+                cfg.height = Int(CGFloat(display.height) * scale)
+                cfg.showsCursor = false
+                cfg.colorSpaceName = CGColorSpace.sRGB
+                let img = try await SCScreenshotManager.captureImage(contentFilter: SCContentFilter(display: display, excludingWindows: []), configuration: cfg)
+                let rep = NSBitmapImageRep(cgImage: img)
+                done(rep.representation(using: .jpeg, properties: [.compressionFactor: 0.92]), nil)
+            } catch {
+                done(nil, error.localizedDescription)
+            }
+        }
+    }
+
     func control(_ action: String) {
         switch action {
         case "requestPermissions":

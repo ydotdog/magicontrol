@@ -42,11 +42,21 @@ final class WDAClient {
 
     func ensureSession() async throws -> String {
         if let s = sessionId { return s }
-        let v = try await request("POST", "/session", ["capabilities": ["alwaysMatch": [String: Any](), "firstMatch": [[String: Any]()]]], timeout: 30)
+        // Don't wait for the app to go idle/quiescent before and after every gesture:
+        // that wait is what made each swipe take seconds and pile up.
+        let caps: [String: Any] = ["shouldWaitForQuiescence": false, "waitForIdleTimeout": 0,
+                                   "shouldUseTestManagerForVisibilityDetection": false]
+        let v = try await request("POST", "/session", ["capabilities": ["alwaysMatch": caps, "firstMatch": [[String: Any]()]]], timeout: 30)
         guard let dict = v as? [String: Any], let sid = dict["sessionId"] as? String else {
             throw WDAError(description: "无法创建 WDA 会话")
         }
         sessionId = sid
+        _ = try? await request("POST", "/session/\(sid)/appium/settings", ["settings": [
+            "waitForIdleTimeout": 0, "animationCoolOffTimeout": 0,
+            // Every command first snapshots the foreground app's accessibility tree; in big apps
+            // (WeChat…) a full snapshot takes 4–8 s per tap. We only use coordinates, so keep it shallow.
+            "snapshotMaxDepth": 1,
+        ]], timeout: 10)
         return sid
     }
 
@@ -56,8 +66,10 @@ final class WDAClient {
         let sid = try await ensureSession()
         do {
             return try await request(method, "/session/\(sid)\(path)", body, timeout: timeout)
-        } catch {
-            let text = "\(error)".lowercased()
+        } catch let error as WDAError {
+            // Only a real WDA "invalid session" error warrants a retry. Network errors must not be
+            // retried: the gesture may already have run, and replaying it caused phantom swipes.
+            let text = error.description.lowercased()
             if text.contains("session") {
                 sessionId = nil
                 let sid2 = try await ensureSession()
@@ -110,7 +122,19 @@ final class WDAClient {
     }
 
     func type(_ text: String) async throws {
+        // Typing has to find the keyboard, which needs a deeper snapshot.
+        _ = try? await sessionCall("POST", "/appium/settings", ["settings": ["snapshotMaxDepth": 50]])
+        defer { Task { _ = try? await self.sessionCall("POST", "/appium/settings", ["settings": ["snapshotMaxDepth": 1]]) } }
         try await sessionCall("POST", "/wda/keys", ["value": [text], "frequency": 60], timeout: 60)
+    }
+
+    /// Full-resolution PNG of the screen.
+    func screenshot() async throws -> Data {
+        guard let b64 = try await request("GET", "/screenshot", timeout: 20) as? String,
+              let data = Data(base64Encoded: b64, options: .ignoreUnknownCharacters) else {
+            throw WDAError(description: "截屏失败")
+        }
+        return data
     }
 
     func pressButton(_ name: String) async throws {

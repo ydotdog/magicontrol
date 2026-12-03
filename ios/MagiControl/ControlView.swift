@@ -1,4 +1,5 @@
 import SwiftUI
+import Photos
 
 struct ControlView: View {
     let remote: RemoteTarget
@@ -7,6 +8,8 @@ struct ControlView: View {
     @StateObject private var controller = RemoteController()
     @AppStorage("quality") private var qualityRaw = StreamQuality.balanced.rawValue
     @State private var showPassword = false
+    @State private var toast: String?
+    @State private var shooting = false
 
     private var info: TargetInfo {
         connection.targets.first { $0.id == remote.info.id } ?? remote.info
@@ -26,6 +29,15 @@ struct ControlView: View {
             VStack {
                 topBar
                 Spacer()
+                if let toast {
+                    Text(toast)
+                        .font(.system(size: 13, weight: .medium))
+                        .padding(.horizontal, 14).padding(.vertical, 8)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .foregroundStyle(.white)
+                        .transition(.opacity)
+                        .padding(.bottom, 6)
+                }
                 bottomBar
             }
             .padding(.horizontal, 12)
@@ -55,7 +67,7 @@ struct ControlView: View {
                 HStack(spacing: 6) {
                     Circle().fill(connection.state == .connected ? Color.green : Color.orange).frame(width: 6, height: 6)
                     Text("\(controller.fps) fps")
-                    if let rtt = connection.rttMs { Text("\(rtt) ms") }
+                    if let rtt = connection.rttMs { Text("网络 \(rtt) ms") }
                     Text(quality.label)
                 }
                 .font(.system(size: 11, weight: .medium).monospacedDigit())
@@ -87,6 +99,7 @@ struct ControlView: View {
         HStack(spacing: 4) {
             BarButton(system: controller.keyboardShown ? "keyboard.chevron.compact.down" : "keyboard") { controller.toggleKeyboard() }
             BarButton(system: "key.fill") { showPassword = true }
+            BarButton(system: shooting ? "hourglass" : "camera.viewfinder") { takeScreenshot() }
             Divider().frame(height: 22).overlay(Color.white.opacity(0.2)).padding(.horizontal, 4)
             if info.isMac {
                 macButtons
@@ -98,6 +111,23 @@ struct ControlView: View {
         .background(.ultraThinMaterial, in: Capsule())
         .overlay(Capsule().stroke(Color.white.opacity(0.08)))
         .foregroundStyle(.white)
+    }
+
+    private func showToast(_ s: String) {
+        withAnimation { toast = s }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) { withAnimation { if toast == s { toast = nil } } }
+    }
+
+    /// Full-resolution screenshot of the remote screen, saved to this phone's Photos.
+    private func takeScreenshot() {
+        guard !shooting else { return }
+        shooting = true
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        connection.screenshot(info.id) { data, err in
+            shooting = false
+            guard let data, let img = UIImage(data: data) else { showToast(err ?? "截屏失败"); return }
+            PhotoSaver.save(img) { ok in showToast(ok ? "截图已保存到相册" : "没有相册权限，无法保存") }
+        }
     }
 
     private func key(_ k: String, _ mods: [String] = []) {
@@ -182,6 +212,18 @@ struct ControlView: View {
         .padding(24)
         .frame(maxWidth: 300)
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+    }
+}
+
+
+enum PhotoSaver {
+    static func save(_ img: UIImage, done: @escaping (Bool) -> Void) {
+        PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
+            guard status == .authorized || status == .limited else { DispatchQueue.main.async { done(false) }; return }
+            PHPhotoLibrary.shared().performChanges({
+                PHAssetChangeRequest.creationRequestForAsset(from: img)
+            }) { ok, _ in DispatchQueue.main.async { done(ok) } }
+        }
     }
 }
 

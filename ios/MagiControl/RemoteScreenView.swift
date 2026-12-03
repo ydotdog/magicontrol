@@ -56,6 +56,14 @@ final class RemoteScreenUIView: UIView, UIScrollViewDelegate, UIGestureRecognize
     private var lastMoveSent = Date.distantPast
     private var lastScroll: CGPoint = .zero
     private var lastLongPress: CGPoint = .zero
+    private var longStart: CGPoint = .zero
+    private var longDragging = false
+    // Mac scrolling (one finger in direct mode, two fingers everywhere) with momentum.
+    private var scrollAnchor: CGPoint?          // normalized point the scroll is aimed at
+    private var pendingScroll: CGPoint = .zero  // remote points not yet sent
+    private var lastScrollSent = Date.distantPast
+    private var momentumV: CGPoint = .zero      // remote points / second
+    private var momentumLink: CADisplayLink?
     private var pendingText = ""
     private var textFlush: DispatchWorkItem?
 
@@ -108,6 +116,7 @@ final class RemoteScreenUIView: UIView, UIScrollViewDelegate, UIGestureRecognize
     required init?(coder: NSCoder) { fatalError() }
 
     func detach() {
+        stopMomentum()
         fpsTimer?.invalidate()
         connection?.setLiveHandler(target.id, nil)
     }
@@ -215,6 +224,7 @@ final class RemoteScreenUIView: UIView, UIScrollViewDelegate, UIGestureRecognize
     }
 
     @objc private func onTap(_ g: UITapGestureRecognizer) {
+        stopMomentum()
         let p = g.location(in: imageView)
         let n = norm(p)
         UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.5)
@@ -256,10 +266,37 @@ final class RemoteScreenUIView: UIView, UIScrollViewDelegate, UIGestureRecognize
                     send(["k": "releaseAtCursor"])
                 default: break
                 }
-            } else if g.state == .began {
-                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                send(["k": "tap", "x": n.x, "y": n.y, "button": "right"])
-                ripple(at: p, color: .systemPurple)
+            } else {
+                // Direct mode: press and hold, then move = drag with the left button (select text,
+                // move windows); press and hold, then lift without moving = right-click.
+                switch g.state {
+                case .began:
+                    stopMomentum()
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    longStart = p
+                    longDragging = false
+                    ripple(at: p, color: .systemBlue)
+                case .changed:
+                    if !longDragging, hypot(p.x - longStart.x, p.y - longStart.y) > 6 {
+                        longDragging = true
+                        let s = norm(longStart)
+                        send(["k": "down", "x": s.x, "y": s.y])
+                    }
+                    if longDragging, Date().timeIntervalSince(lastMoveSent) > 1.0 / 60 {
+                        lastMoveSent = Date()
+                        send(["k": "move", "x": n.x, "y": n.y])
+                    }
+                case .ended, .cancelled, .failed:
+                    if longDragging {
+                        send(["k": "up", "x": n.x, "y": n.y])
+                    } else if g.state == .ended {
+                        let s = norm(longStart)
+                        send(["k": "tap", "x": s.x, "y": s.y, "button": "right"])
+                        ripple(at: longStart, color: .systemPurple)
+                    }
+                    longDragging = false
+                default: break
+                }
             }
         } else if g.state == .began {
             UIImpactFeedbackGenerator(style: .medium).impactOccurred()
@@ -278,22 +315,8 @@ final class RemoteScreenUIView: UIView, UIScrollViewDelegate, UIGestureRecognize
                 lastPan = p
                 return
             }
-            let n = norm(p)
-            switch g.state {
-            case .began:
-                // Start the drag where the finger first touched.
-                let start = norm(CGPoint(x: p.x - g.translation(in: imageView).x, y: p.y - g.translation(in: imageView).y))
-                send(["k": "down", "x": start.x, "y": start.y])
-                send(["k": "move", "x": n.x, "y": n.y])
-            case .changed:
-                if Date().timeIntervalSince(lastMoveSent) > 1.0 / 60 {
-                    lastMoveSent = Date()
-                    send(["k": "move", "x": n.x, "y": n.y])
-                }
-            case .ended, .cancelled, .failed:
-                send(["k": "up", "x": n.x, "y": n.y])
-            default: break
-            }
+            // Direct mode: one finger scrolls, like on a phone (hold first to drag instead).
+            handleScroll(g, anchored: true)
         } else {
             switch g.state {
             case .began:
@@ -328,15 +351,76 @@ final class RemoteScreenUIView: UIView, UIScrollViewDelegate, UIGestureRecognize
     }
 
     @objc private func onScrollPan(_ g: UIPanGestureRecognizer) {
+        guard target.isMac else { return }
+        handleScroll(g, anchored: !trackpadMode)
+    }
+
+    /// Content follows the finger 1:1 (natural scrolling); a flick keeps gliding.
+    private func handleScroll(_ g: UIPanGestureRecognizer, anchored: Bool) {
         let t = g.translation(in: imageView)
-        if g.state == .began { lastScroll = t; return }
-        guard g.state == .changed else { return }
-        let s = remoteScale * 1.2
-        let dx = (t.x - lastScroll.x) * s, dy = (t.y - lastScroll.y) * s
-        lastScroll = t
-        if target.isMac {
-            send(["k": "scroll", "dx": dx, "dy": dy])
+        let s = remoteScale
+        switch g.state {
+        case .began:
+            stopMomentum()
+            lastScroll = t
+            pendingScroll = .zero
+            if anchored {
+                let p = g.location(in: imageView)
+                scrollAnchor = norm(CGPoint(x: p.x - t.x, y: p.y - t.y))
+            } else {
+                scrollAnchor = nil
+            }
+        case .changed:
+            pendingScroll.x += (t.x - lastScroll.x) * s
+            pendingScroll.y += (t.y - lastScroll.y) * s
+            lastScroll = t
+            if Date().timeIntervalSince(lastScrollSent) > 1.0 / 60 { flushScroll() }
+        case .ended:
+            flushScroll()
+            let v = g.velocity(in: imageView)
+            startMomentum(CGPoint(x: v.x * s, y: v.y * s))
+        case .cancelled, .failed:
+            flushScroll()
+        default: break
         }
+    }
+
+    private func flushScroll() {
+        let dx = pendingScroll.x.rounded(), dy = pendingScroll.y.rounded()
+        guard dx != 0 || dy != 0 else { return }
+        pendingScroll.x -= dx
+        pendingScroll.y -= dy
+        lastScrollSent = Date()
+        var e: [String: Any] = ["k": "scroll", "dx": dx, "dy": dy]
+        if let a = scrollAnchor { e["x"] = a.x; e["y"] = a.y }
+        send(e)
+    }
+
+    private func startMomentum(_ v: CGPoint) {
+        stopMomentum()
+        guard hypot(v.x, v.y) > 250 else { return }
+        momentumV = v
+        let link = CADisplayLink(target: self, selector: #selector(stepMomentum(_:)))
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
+        link.add(to: .main, forMode: .common)
+        momentumLink = link
+    }
+
+    @objc private func stepMomentum(_ link: CADisplayLink) {
+        let dt = max(link.targetTimestamp - link.timestamp, 1.0 / 120)
+        pendingScroll.x += momentumV.x * dt
+        pendingScroll.y += momentumV.y * dt
+        flushScroll()
+        let decay = pow(0.955, dt * 60)
+        momentumV.x *= decay
+        momentumV.y *= decay
+        if hypot(momentumV.x, momentumV.y) < 40 { stopMomentum() }
+    }
+
+    private func stopMomentum() {
+        momentumLink?.invalidate()
+        momentumLink = nil
+        momentumV = .zero
     }
 
     // MARK: keyboard

@@ -226,6 +226,11 @@ final class HostConnection: ObservableObject {
             if let ts = obj["ts"] as? Double {
                 rttMs = Int(Date().timeIntervalSince1970 * 1000 - ts)
             }
+        case "shot":
+            if let req = obj["req"] as? Int, let cb = shotCallbacks.removeValue(forKey: req) {
+                if let b64 = obj["data"] as? String, let data = Data(base64Encoded: b64) { cb(data, nil) }
+                else { cb(nil, obj["error"] as? String ?? "截屏失败") }
+            }
         case "error":
             state = .failed(obj["msg"] as? String ?? "错误")
         default: break
@@ -277,6 +282,21 @@ final class HostConnection: ObservableObject {
 
     func input(_ id: String, _ e: [String: Any]) {
         send(["t": "input", "target": id, "e": e])
+    }
+
+    private var shotCallbacks: [Int: (Data?, String?) -> Void] = [:]
+    private var shotReq = 0
+
+    /// Asks the host for a full-resolution screenshot of a target.
+    func screenshot(_ id: String, done: @escaping (Data?, String?) -> Void) {
+        guard state == .connected else { done(nil, "未连接"); return }
+        shotReq += 1
+        let req = shotReq
+        shotCallbacks[req] = done
+        send(["t": "shot", "target": id, "req": req])
+        DispatchQueue.main.asyncAfter(deadline: .now() + 25) { [weak self] in
+            if let cb = self?.shotCallbacks.removeValue(forKey: req) { cb(nil, "截屏超时") }
+        }
     }
 
     func control(_ id: String, _ action: String) {
