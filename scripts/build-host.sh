@@ -1,0 +1,40 @@
+#!/bin/bash
+# Build MagiHost.app (menu bar host) and install it to ~/Applications.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT/host"
+swift build -c release
+APP="$ROOT/build/MagiHost.app"
+rm -rf "$APP"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+cp .build/release/MagiHost "$APP/Contents/MacOS/MagiHost"
+cat > "$APP/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>dog.y.magicontrol.host</string>
+  <key>CFBundleName</key><string>MagiHost</string>
+  <key>CFBundleDisplayName</key><string>MagiHost</string>
+  <key>CFBundleExecutable</key><string>MagiHost</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>0.1.0</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>LSMinimumSystemVersion</key><string>14.0</string>
+  <key>LSUIElement</key><true/>
+  <key>NSLocalNetworkUsageDescription</key><string>MagiHost 通过局域网与 iPhone 上的 MagiControl 通信。</string>
+  <key>NSBonjourServices</key><array><string>_magicontrol._tcp</string></array>
+</dict></plist>
+PLIST
+IDENTITY="${SIGN_IDENTITY:-$(security find-identity -v -p codesigning | grep -m1 'Apple Development' | sed -E 's/.*"(.*)"/\1/')}"
+if [ -n "$IDENTITY" ]; then
+  codesign --force --options runtime --sign "$IDENTITY" "$APP"
+else
+  codesign --force --sign - "$APP"
+fi
+DEST="$HOME/Applications/MagiHost.app"
+mkdir -p "$HOME/Applications"
+pkill -x MagiHost 2>/dev/null || true
+rm -rf "$DEST"
+cp -R "$APP" "$DEST"
+echo "Installed $DEST (signed with: ${IDENTITY:-ad-hoc})"
+echo "Start it with: open \"$DEST\""

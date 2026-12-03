@@ -1,0 +1,260 @@
+import SwiftUI
+
+struct ControlView: View {
+    let remote: RemoteTarget
+    @ObservedObject var connection: HostConnection
+    @Environment(\.dismiss) private var dismiss
+    @StateObject private var controller = RemoteController()
+    @AppStorage("quality") private var qualityRaw = StreamQuality.balanced.rawValue
+    @State private var showPassword = false
+
+    private var info: TargetInfo {
+        connection.targets.first { $0.id == remote.info.id } ?? remote.info
+    }
+    private var quality: StreamQuality { StreamQuality(rawValue: qualityRaw) ?? .balanced }
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            RemoteScreenView(target: info, connection: connection, controller: controller)
+                .ignoresSafeArea()
+
+            if info.status != "idle" || !controller.hasFrame {
+                statusOverlay
+            }
+
+            VStack {
+                topBar
+                Spacer()
+                bottomBar
+            }
+            .padding(.horizontal, 12)
+            .padding(.bottom, controller.keyboardShown ? 4 : 8)
+        }
+        .statusBarHidden(true)
+        .persistentSystemOverlays(.hidden)
+        .onAppear { connection.subscribe(info.id, mode: "live", quality: quality) }
+        .onDisappear { connection.subscribe(info.id, mode: "thumb") }
+        .onChange(of: qualityRaw) { _, _ in connection.subscribe(info.id, mode: "live", quality: quality) }
+        .sheet(isPresented: $showPassword) {
+            PasswordSheet { text, pressReturn in
+                connection.input(info.id, ["k": "text", "s": text])
+                if pressReturn { connection.input(info.id, ["k": "key", "key": "return", "mods": [String]()]) }
+            }
+            .presentationDetents([.medium])
+        }
+    }
+
+    // MARK: bars
+
+    private var topBar: some View {
+        HStack(spacing: 10) {
+            CircleButton(system: "chevron.down") { dismiss() }
+            VStack(alignment: .leading, spacing: 1) {
+                Text(info.name).font(.system(size: 15, weight: .semibold))
+                HStack(spacing: 6) {
+                    Circle().fill(connection.state == .connected ? Color.green : Color.orange).frame(width: 6, height: 6)
+                    Text("\(controller.fps) fps")
+                    if let rtt = connection.rttMs { Text("\(rtt) ms") }
+                    Text(quality.label)
+                }
+                .font(.system(size: 11, weight: .medium).monospacedDigit())
+                .foregroundStyle(.white.opacity(0.6))
+            }
+            .padding(.horizontal, 12).padding(.vertical, 6)
+            .background(.ultraThinMaterial, in: Capsule())
+            Spacer()
+            Menu {
+                Picker("画质", selection: $qualityRaw) {
+                    ForEach(StreamQuality.allCases, id: \.rawValue) { q in Text(q.label).tag(q.rawValue) }
+                }
+                if info.isMac {
+                    Toggle("触控板模式", isOn: $controller.trackpadMode)
+                }
+                Button("还原缩放", systemImage: "arrow.down.right.and.arrow.up.left") { controller.resetZoom() }
+                if !info.isMac {
+                    Button("重启 WDA", systemImage: "arrow.clockwise") { connection.control(info.id, "restart") }
+                    Button("暂停这台设备", systemImage: "pause.circle") { connection.control(info.id, "stop"); dismiss() }
+                }
+            } label: {
+                CircleButtonLabel(system: "ellipsis")
+            }
+        }
+        .foregroundStyle(.white)
+    }
+
+    private var bottomBar: some View {
+        HStack(spacing: 4) {
+            BarButton(system: controller.keyboardShown ? "keyboard.chevron.compact.down" : "keyboard") { controller.toggleKeyboard() }
+            BarButton(system: "key.fill") { showPassword = true }
+            Divider().frame(height: 22).overlay(Color.white.opacity(0.2)).padding(.horizontal, 4)
+            if info.isMac {
+                macButtons
+            } else {
+                phoneButtons
+            }
+        }
+        .padding(.horizontal, 10).padding(.vertical, 6)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(Capsule().stroke(Color.white.opacity(0.08)))
+        .foregroundStyle(.white)
+    }
+
+    private func key(_ k: String, _ mods: [String] = []) {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        connection.input(info.id, ["k": "key", "key": k, "mods": mods])
+    }
+
+    @ViewBuilder private var macButtons: some View {
+        BarButton(system: "magnifyingglass") { key("space", ["cmd"]) }
+        BarButton(system: "square.grid.3x1.below.line.grid.1x2") { key("up", ["ctrl"]) }
+        BarButton(system: "arrow.left.arrow.right.square") { key("tab", ["cmd"]) }
+        Menu {
+            Section("编辑") {
+                Button("复制 ⌘C") { key("c", ["cmd"]) }
+                Button("粘贴 ⌘V") { key("v", ["cmd"]) }
+                Button("剪切 ⌘X") { key("x", ["cmd"]) }
+                Button("全选 ⌘A") { key("a", ["cmd"]) }
+                Button("撤销 ⌘Z") { key("z", ["cmd"]) }
+            }
+            Section("窗口") {
+                Button("新标签 ⌘T") { key("t", ["cmd"]) }
+                Button("关闭窗口 ⌘W") { key("w", ["cmd"]) }
+                Button("退出 App ⌘Q") { key("q", ["cmd"]) }
+                Button("全屏 ⌃⌘F") { key("f", ["ctrl", "cmd"]) }
+                Button("显示桌面 F11") { key("f11") }
+            }
+            Section("系统") {
+                Button("ESC") { key("esc") }
+                Button("音量 +") { key("volup") }
+                Button("音量 −") { key("voldown") }
+                Button("锁定屏幕 ⌃⌘Q") { key("q", ["ctrl", "cmd"]) }
+            }
+        } label: {
+            Image(systemName: "command").font(.system(size: 17, weight: .medium)).frame(width: 40, height: 36)
+        }
+    }
+
+    @ViewBuilder private var phoneButtons: some View {
+        BarButton(system: "circle.circle") { key("home") }
+        BarButton(system: "square.stack") { key("appswitcher") }
+        Menu {
+            Button("控制中心", systemImage: "switch.2") { key("controlcenter") }
+            Button("通知中心", systemImage: "bell") { key("notifications") }
+            Button("音量 +", systemImage: "speaker.plus") { key("volup") }
+            Button("音量 −", systemImage: "speaker.minus") { key("voldown") }
+            Button("锁屏", systemImage: "lock") { key("lock") }
+            Button("点亮/解锁", systemImage: "lock.open") { key("unlock") }
+        } label: {
+            Image(systemName: "ellipsis.circle").font(.system(size: 17, weight: .medium)).frame(width: 40, height: 36)
+        }
+    }
+
+    // MARK: overlay
+
+    @ViewBuilder private var statusOverlay: some View {
+        VStack(spacing: 12) {
+            switch info.status {
+            case "idle":
+                ProgressView().tint(.white)
+                Text("正在接收画面…").font(.subheadline)
+            case "starting":
+                ProgressView().tint(.white)
+                Text(info.detail).font(.subheadline).multilineTextAlignment(.center)
+            case "disabled":
+                Image(systemName: "pause.circle").font(.system(size: 34))
+                Text("这台设备已暂停").font(.headline)
+                Button("启动") { connection.control(info.id, "start") }
+                    .buttonStyle(.borderedProminent).tint(.purple)
+            default:
+                Image(systemName: info.status == "offline" ? "moon.zzz" : "exclamationmark.triangle").font(.system(size: 30))
+                Text(info.detail).font(.subheadline).multilineTextAlignment(.center)
+                if info.isMac {
+                    Button("在 Mac 上请求权限") { connection.control(info.id, "requestPermissions") }
+                        .buttonStyle(.bordered)
+                } else {
+                    Button("重试") { connection.control(info.id, "restart") }
+                        .buttonStyle(.borderedProminent).tint(.purple)
+                }
+            }
+        }
+        .foregroundStyle(.white)
+        .padding(24)
+        .frame(maxWidth: 300)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+    }
+}
+
+struct BarButton: View {
+    let system: String
+    let action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: system).font(.system(size: 17, weight: .medium)).frame(width: 40, height: 36)
+        }
+    }
+}
+
+struct CircleButtonLabel: View {
+    let system: String
+    var body: some View {
+        Image(systemName: system)
+            .font(.system(size: 16, weight: .semibold))
+            .frame(width: 40, height: 40)
+            .background(.ultraThinMaterial, in: Circle())
+            .overlay(Circle().stroke(Color.white.opacity(0.08)))
+    }
+}
+
+struct CircleButton: View {
+    let system: String
+    let action: () -> Void
+    var body: some View {
+        Button(action: action) { CircleButtonLabel(system: system) }.foregroundStyle(.white)
+    }
+}
+
+/// Fill passwords from Apple Passwords / 1Password locally, then type them on the remote device.
+struct PasswordSheet: View {
+    var send: (String, Bool) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var username = ""
+    @State private var password = ""
+    @State private var pressReturn = false
+    @FocusState private var focus: Field?
+    enum Field { case user, pass }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("账号", text: $username)
+                        .textContentType(.username)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .focused($focus, equals: .user)
+                    SecureField("密码", text: $password)
+                        .textContentType(.password)
+                        .focused($focus, equals: .pass)
+                } footer: {
+                    Text("点输入框，键盘上方会出现“密码”自动填充（支持 Apple 密码 和 1Password）。先在远端点中对应的输入框，再点下面的按钮发送。密码不会被保存。")
+                }
+                Section {
+                    Toggle("发送后按回车", isOn: $pressReturn)
+                    Button("发送账号") { send(username, false) }.disabled(username.isEmpty)
+                    Button("发送密码") {
+                        send(password, pressReturn)
+                        password = ""; username = ""
+                        dismiss()
+                    }.disabled(password.isEmpty)
+                }
+            }
+            .navigationTitle("填充密码")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } } }
+            .onAppear { focus = .user }
+            .onDisappear { password = ""; username = "" }
+        }
+        .preferredColorScheme(.dark)
+    }
+}

@@ -1,0 +1,501 @@
+import SwiftUI
+import UIKit
+
+/// Bridges SwiftUI toolbar buttons to the UIKit remote view.
+@MainActor
+final class RemoteController: ObservableObject {
+    weak var view: RemoteScreenUIView?
+    @Published var keyboardShown = false
+    @Published var fps = 0
+    @Published var trackpadMode = false
+    @Published var hasFrame = false
+
+    func toggleKeyboard() { view?.toggleKeyboard() }
+    func resetZoom() { view?.resetZoom() }
+}
+
+struct RemoteScreenView: UIViewRepresentable {
+    let target: TargetInfo
+    let connection: HostConnection
+    @ObservedObject var controller: RemoteController
+
+    func makeUIView(context: Context) -> RemoteScreenUIView {
+        let v = RemoteScreenUIView(target: target, connection: connection, controller: controller)
+        controller.view = v
+        return v
+    }
+
+    func updateUIView(_ v: RemoteScreenUIView, context: Context) {
+        v.target = target
+        v.trackpadMode = controller.trackpadMode
+        v.setNeedsLayout()
+    }
+
+    static func dismantleUIView(_ v: RemoteScreenUIView, coordinator: ()) {
+        v.detach()
+    }
+}
+
+final class RemoteScreenUIView: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegate {
+    var target: TargetInfo
+    private weak var connection: HostConnection?
+    private weak var controller: RemoteController?
+    var trackpadMode = false
+
+    private let scroll = UIScrollView()
+    private let imageView = UIImageView()
+    private let keyField = KeyCaptureField()
+    private var imageSize: CGSize = .zero
+    private var frameCount = 0
+    private var fpsTimer: Timer?
+
+    // gesture state
+    private var panStart: CGPoint = .zero
+    private var panStartTime = Date()
+    private var lastPan: CGPoint = .zero
+    private var lastMoveSent = Date.distantPast
+    private var lastScroll: CGPoint = .zero
+    private var lastLongPress: CGPoint = .zero
+    private var pendingText = ""
+    private var textFlush: DispatchWorkItem?
+
+    init(target: TargetInfo, connection: HostConnection, controller: RemoteController) {
+        self.target = target
+        self.connection = connection
+        self.controller = controller
+        super.init(frame: .zero)
+        backgroundColor = .black
+
+        scroll.delegate = self
+        scroll.minimumZoomScale = 1
+        scroll.maximumZoomScale = 5
+        scroll.showsVerticalScrollIndicator = false
+        scroll.showsHorizontalScrollIndicator = false
+        scroll.contentInsetAdjustmentBehavior = .never
+        scroll.panGestureRecognizer.isEnabled = false // pinch moves the zoomed view; fingers drive the remote
+        scroll.bouncesZoom = true
+        addSubview(scroll)
+
+        imageView.contentMode = .scaleToFill
+        imageView.isUserInteractionEnabled = true
+        imageView.layer.minificationFilter = .trilinear
+        imageView.layer.cornerRadius = target.isMac ? 6 : 18
+        imageView.layer.cornerCurve = .continuous
+        imageView.clipsToBounds = true
+        scroll.addSubview(imageView)
+
+        keyField.alpha = 0.02
+        keyField.frame = CGRect(x: -100, y: 0, width: 10, height: 10)
+        keyField.isMac = target.isMac
+        keyField.onText = { [weak self] s in self?.sendText(s) }
+        keyField.onKey = { [weak self] key, mods in self?.sendKey(key, mods) }
+        keyField.onVisibility = { [weak self] shown in self?.controller?.keyboardShown = shown }
+        addSubview(keyField)
+
+        installGestures()
+
+        connection.setLiveHandler(target.id) { [weak self] img in self?.show(img) }
+        if let t = connection.thumbs[target.id] { show(t, countFrame: false) }
+        fpsTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            MainActor.assumeIsolated {
+                self.controller?.fps = self.frameCount
+                self.frameCount = 0
+            }
+        }
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func detach() {
+        fpsTimer?.invalidate()
+        connection?.setLiveHandler(target.id, nil)
+    }
+
+    private func show(_ img: UIImage, countFrame: Bool = true) {
+        imageView.image = img
+        if countFrame { frameCount += 1 }
+        if controller?.hasFrame == false { controller?.hasFrame = true }
+        if img.size != imageSize {
+            imageSize = img.size
+            setNeedsLayout()
+        }
+    }
+
+    // MARK: layout
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let zoom = scroll.zoomScale
+        scroll.frame = bounds
+        let aspect: CGFloat = imageSize.width > 0 ? imageSize.width / imageSize.height : target.aspect
+        let inset = safeAreaInsets
+        let avail = bounds.inset(by: UIEdgeInsets(top: inset.top + 52, left: inset.left + 8, bottom: inset.bottom + 70, right: inset.right + 8))
+        var w = avail.width, h = w / aspect
+        if h > avail.height { h = avail.height; w = h * aspect }
+        if zoom == 1 {
+            imageView.frame = CGRect(x: avail.midX - w / 2, y: avail.midY - h / 2, width: w, height: h)
+            scroll.contentSize = bounds.size
+        }
+    }
+
+    func viewForZooming(in scrollView: UIScrollView) -> UIView? { imageView }
+
+    func scrollViewDidZoom(_ scrollView: UIScrollView) {
+        // Keep the image centered when smaller than the viewport.
+        let b = scrollView.bounds.size
+        let f = imageView.frame
+        let offX = max((b.width - f.width) / 2, 0)
+        let offY = max((b.height - f.height) / 2, 0)
+        if f.width < b.width { imageView.center.x = b.width / 2 } else { _ = offX }
+        if f.height < b.height { imageView.center.y = b.height / 2 } else { _ = offY }
+    }
+
+    func resetZoom() {
+        scroll.setZoomScale(1, animated: true)
+        setNeedsLayout()
+    }
+
+    // MARK: gestures
+
+    private func installGestures() {
+        let tap = UITapGestureRecognizer(target: self, action: #selector(onTap(_:)))
+        let twoTap = UITapGestureRecognizer(target: self, action: #selector(onTwoFingerTap(_:)))
+        twoTap.numberOfTouchesRequired = 2
+        let long = UILongPressGestureRecognizer(target: self, action: #selector(onLongPress(_:)))
+        long.minimumPressDuration = 0.45
+        long.allowableMovement = 12
+        let pan = UIPanGestureRecognizer(target: self, action: #selector(onPan(_:)))
+        pan.maximumNumberOfTouches = 1
+        let scrollPan = UIPanGestureRecognizer(target: self, action: #selector(onScrollPan(_:)))
+        scrollPan.minimumNumberOfTouches = 2
+        scrollPan.maximumNumberOfTouches = 2
+        scrollPan.delegate = self
+        let threeTap = UITapGestureRecognizer(target: self, action: #selector(onThreeTap))
+        threeTap.numberOfTouchesRequired = 2
+        threeTap.numberOfTapsRequired = 2
+        twoTap.require(toFail: threeTap)
+        for g in [tap, twoTap, long, pan, scrollPan, threeTap] { imageView.addGestureRecognizer(g) }
+        tap.require(toFail: long)
+    }
+
+    func gestureRecognizer(_ g: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+        other == scroll.pinchGestureRecognizer
+    }
+
+    private func norm(_ p: CGPoint) -> CGPoint {
+        let b = imageView.bounds
+        return CGPoint(x: min(max(p.x / b.width, 0), 1), y: min(max(p.y / b.height, 0), 1))
+    }
+
+    /// Remote points per on-screen point (for relative motion).
+    private var remoteScale: CGFloat {
+        let w = imageView.frame.width
+        return w > 0 ? CGFloat(target.width) / w : 1
+    }
+
+    private func send(_ e: [String: Any]) {
+        connection?.input(target.id, e)
+    }
+
+    private func ripple(at p: CGPoint, color: UIColor = .white) {
+        let size: CGFloat = 34
+        let v = UIView(frame: CGRect(x: p.x - size / 2, y: p.y - size / 2, width: size, height: size))
+        v.layer.cornerRadius = size / 2
+        v.layer.borderWidth = 2
+        v.layer.borderColor = color.withAlphaComponent(0.9).cgColor
+        v.backgroundColor = color.withAlphaComponent(0.18)
+        v.isUserInteractionEnabled = false
+        let local = imageView.convert(p, to: self)
+        v.center = local
+        addSubview(v)
+        UIView.animate(withDuration: 0.35, animations: {
+            v.transform = CGAffineTransform(scaleX: 1.5, y: 1.5); v.alpha = 0
+        }, completion: { _ in v.removeFromSuperview() })
+    }
+
+    @objc private func onTap(_ g: UITapGestureRecognizer) {
+        let p = g.location(in: imageView)
+        let n = norm(p)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.5)
+        if target.isMac && trackpadMode {
+            send(["k": "click"])
+        } else {
+            send(["k": "tap", "x": n.x, "y": n.y])
+            ripple(at: p)
+        }
+    }
+
+    @objc private func onTwoFingerTap(_ g: UITapGestureRecognizer) {
+        guard target.isMac else { return }
+        let p = g.location(in: imageView)
+        let n = norm(p)
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        if trackpadMode { send(["k": "click", "button": "right"]) }
+        else { send(["k": "tap", "x": n.x, "y": n.y, "button": "right"]); ripple(at: p, color: .systemPurple) }
+    }
+
+    @objc private func onThreeTap() { resetZoom() }
+
+    @objc private func onLongPress(_ g: UILongPressGestureRecognizer) {
+        let p = g.location(in: imageView)
+        let n = norm(p)
+        if target.isMac {
+            if trackpadMode {
+                // Long-press then move = drag with the button held.
+                switch g.state {
+                case .began:
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    lastLongPress = p
+                    send(["k": "pressAtCursor"])
+                case .changed:
+                    let s = remoteScale * 1.6
+                    send(["k": "moveBy", "dx": (p.x - lastLongPress.x) * s, "dy": (p.y - lastLongPress.y) * s])
+                    lastLongPress = p
+                case .ended, .cancelled:
+                    send(["k": "releaseAtCursor"])
+                default: break
+                }
+            } else if g.state == .began {
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                send(["k": "tap", "x": n.x, "y": n.y, "button": "right"])
+                ripple(at: p, color: .systemPurple)
+            }
+        } else if g.state == .began {
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            send(["k": "longpress", "x": n.x, "y": n.y, "dur": 1.0])
+            ripple(at: p, color: .systemPurple)
+        }
+    }
+
+    @objc private func onPan(_ g: UIPanGestureRecognizer) {
+        let p = g.location(in: imageView)
+        if target.isMac {
+            if trackpadMode {
+                if g.state == .began { lastPan = p; return }
+                let s = remoteScale * 1.6
+                send(["k": "moveBy", "dx": (p.x - lastPan.x) * s, "dy": (p.y - lastPan.y) * s])
+                lastPan = p
+                return
+            }
+            let n = norm(p)
+            switch g.state {
+            case .began:
+                // Start the drag where the finger first touched.
+                let start = norm(CGPoint(x: p.x - g.translation(in: imageView).x, y: p.y - g.translation(in: imageView).y))
+                send(["k": "down", "x": start.x, "y": start.y])
+                send(["k": "move", "x": n.x, "y": n.y])
+            case .changed:
+                if Date().timeIntervalSince(lastMoveSent) > 1.0 / 60 {
+                    lastMoveSent = Date()
+                    send(["k": "move", "x": n.x, "y": n.y])
+                }
+            case .ended, .cancelled, .failed:
+                send(["k": "up", "x": n.x, "y": n.y])
+            default: break
+            }
+        } else {
+            switch g.state {
+            case .began:
+                let t = g.translation(in: imageView)
+                panStart = CGPoint(x: p.x - t.x, y: p.y - t.y)
+                panStartTime = Date().addingTimeInterval(-0.05)
+            case .ended:
+                let a = norm(panStart), b = norm(p)
+                let ms = Int(min(max(Date().timeIntervalSince(panStartTime) * 1000, 60), 1500))
+                send(["k": "swipe", "x1": a.x, "y1": a.y, "x2": b.x, "y2": b.y, "ms": ms])
+                drawTrail(from: panStart, to: p)
+            default: break
+            }
+        }
+    }
+
+    private func drawTrail(from a: CGPoint, to b: CGPoint) {
+        let path = UIBezierPath()
+        path.move(to: imageView.convert(a, to: self))
+        path.addLine(to: imageView.convert(b, to: self))
+        let layer = CAShapeLayer()
+        layer.path = path.cgPath
+        layer.strokeColor = UIColor.white.withAlphaComponent(0.7).cgColor
+        layer.lineWidth = 5
+        layer.lineCap = .round
+        self.layer.addSublayer(layer)
+        let anim = CABasicAnimation(keyPath: "opacity")
+        anim.fromValue = 1; anim.toValue = 0; anim.duration = 0.4
+        layer.opacity = 0
+        layer.add(anim, forKey: nil)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { layer.removeFromSuperlayer() }
+    }
+
+    @objc private func onScrollPan(_ g: UIPanGestureRecognizer) {
+        let t = g.translation(in: imageView)
+        if g.state == .began { lastScroll = t; return }
+        guard g.state == .changed else { return }
+        let s = remoteScale * 1.2
+        let dx = (t.x - lastScroll.x) * s, dy = (t.y - lastScroll.y) * s
+        lastScroll = t
+        if target.isMac {
+            send(["k": "scroll", "dx": dx, "dy": dy])
+        }
+    }
+
+    // MARK: keyboard
+
+    func toggleKeyboard() {
+        if keyField.isFirstResponder { keyField.resignFirstResponder() } else { keyField.becomeFirstResponder() }
+    }
+
+    private func sendText(_ s: String) {
+        if target.isMac {
+            send(["k": "text", "s": s])
+        } else {
+            // WDA typing is slow per request; batch keystrokes briefly.
+            pendingText += s
+            textFlush?.cancel()
+            let w = DispatchWorkItem { [weak self] in
+                guard let self, !self.pendingText.isEmpty else { return }
+                self.send(["k": "text", "s": self.pendingText])
+                self.pendingText = ""
+            }
+            textFlush = w
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: w)
+        }
+    }
+
+    private func sendKey(_ key: String, _ mods: [String]) {
+        if !target.isMac, !pendingText.isEmpty {
+            textFlush?.perform()
+        }
+        send(["k": "key", "key": key, "mods": mods])
+    }
+}
+
+/// Invisible text field that captures typing (IME-aware) and forwards it.
+final class KeyCaptureField: UITextField, UITextFieldDelegate {
+    var onText: ((String) -> Void)?
+    var onKey: ((String, [String]) -> Void)?
+    var onVisibility: ((Bool) -> Void)?
+    var isMac = true { didSet { inputAccessoryView = makeAccessory() } }
+    private var activeMods: Set<String> = []
+    private var modButtons: [String: UIButton] = [:]
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        delegate = self
+        autocorrectionType = .no
+        autocapitalizationType = .none
+        spellCheckingType = .no
+        smartQuotesType = .no
+        smartDashesType = .no
+        smartInsertDeleteType = .no
+        returnKeyType = .default
+        keyboardAppearance = .dark
+        addTarget(self, action: #selector(changed), for: .editingChanged)
+        inputAccessoryView = makeAccessory()
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func becomeFirstResponder() -> Bool {
+        let r = super.becomeFirstResponder()
+        if r { onVisibility?(true) }
+        return r
+    }
+
+    override func resignFirstResponder() -> Bool {
+        let r = super.resignFirstResponder()
+        if r { onVisibility?(false) }
+        return r
+    }
+
+    @objc private func changed() {
+        guard markedTextRange == nil, let t = text, !t.isEmpty else { return }
+        text = ""
+        if !activeMods.isEmpty, t.count == 1 {
+            onKey?(t.lowercased(), Array(activeMods))
+            clearMods()
+        } else {
+            onText?(t)
+        }
+    }
+
+    override func deleteBackward() {
+        if (text ?? "").isEmpty && markedTextRange == nil {
+            onKey?("backspace", Array(activeMods))
+            clearMods()
+            return
+        }
+        super.deleteBackward()
+    }
+
+    func textFieldShouldReturn(_ textField: UITextField) -> Bool {
+        if markedTextRange != nil { return true }
+        onKey?("return", Array(activeMods))
+        clearMods()
+        return false
+    }
+
+    private func clearMods() {
+        activeMods.removeAll()
+        for (_, b) in modButtons { b.isSelected = false; b.backgroundColor = UIColor.white.withAlphaComponent(0.1) }
+    }
+
+    private func makeAccessory() -> UIView {
+        let bar = UIView(frame: CGRect(x: 0, y: 0, width: 100, height: 46))
+        bar.backgroundColor = UIColor(white: 0.1, alpha: 0.96)
+        let scroll = UIScrollView()
+        scroll.showsHorizontalScrollIndicator = false
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        bar.addSubview(scroll)
+        let stack = UIStackView()
+        stack.axis = .horizontal
+        stack.spacing = 6
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        scroll.addSubview(stack)
+        NSLayoutConstraint.activate([
+            scroll.leadingAnchor.constraint(equalTo: bar.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: bar.trailingAnchor),
+            scroll.topAnchor.constraint(equalTo: bar.topAnchor),
+            scroll.bottomAnchor.constraint(equalTo: bar.bottomAnchor),
+            stack.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor, constant: 8),
+            stack.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor, constant: -8),
+            stack.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
+            stack.heightAnchor.constraint(equalToConstant: 34),
+        ])
+        modButtons = [:]
+        var items: [(String, String)] = []
+        if isMac {
+            items = [("⌘", "mod:cmd"), ("⌃", "mod:ctrl"), ("⌥", "mod:alt"), ("⇧", "mod:shift"),
+                     ("esc", "esc"), ("tab", "tab"), ("←", "left"), ("↑", "up"), ("↓", "down"), ("→", "right"),
+                     ("⌦", "delete"), ("⏎", "return")]
+        } else {
+            items = [("⌫", "backspace"), ("⏎", "return")]
+        }
+        items.append(("⌄", "hide"))
+        for (title, action) in items {
+            let b = UIButton(type: .system)
+            b.setTitle(title, for: .normal)
+            b.titleLabel?.font = .systemFont(ofSize: 16, weight: .medium)
+            b.tintColor = .white
+            b.backgroundColor = UIColor.white.withAlphaComponent(0.1)
+            b.layer.cornerRadius = 8
+            b.contentEdgeInsets = UIEdgeInsets(top: 0, left: 12, bottom: 0, right: 12)
+            b.addAction(UIAction { [weak self, weak b] _ in
+                guard let self, let b else { return }
+                UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.4)
+                if action == "hide" { _ = self.resignFirstResponder(); return }
+                if action.hasPrefix("mod:") {
+                    let m = String(action.dropFirst(4))
+                    if self.activeMods.contains(m) { self.activeMods.remove(m); b.backgroundColor = UIColor.white.withAlphaComponent(0.1) }
+                    else { self.activeMods.insert(m); b.backgroundColor = UIColor.systemPurple }
+                    return
+                }
+                self.onKey?(action, Array(self.activeMods))
+                self.clearMods()
+            }, for: .touchUpInside)
+            if action.hasPrefix("mod:") { modButtons[action] = b }
+            stack.addArrangedSubview(b)
+        }
+        return bar
+    }
+}
