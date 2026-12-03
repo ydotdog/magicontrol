@@ -19,6 +19,7 @@ if [ -z "${PROFILE:-}" ]; then
 fi
 [ -n "${PROFILE:-}" ] || { echo "No dev profile for $TEAM_ID found; pass PROFILE=."; exit 1; }
 
+[ -f "$ROOT/link/out/ios/libmagilink.a" ] || "$ROOT/link/build.sh"
 cd "$ROOT/ios"
 command -v xcodegen >/dev/null || { echo "brew install xcodegen"; exit 1; }
 xcodegen generate -q

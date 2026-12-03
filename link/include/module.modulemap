@@ -1,0 +1,5 @@
+module MagiLink {
+    header "magilink.h"
+    link "magilink"
+    export *
+}

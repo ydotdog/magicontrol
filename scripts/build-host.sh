@@ -2,6 +2,7 @@
 # Build MagiHost.app (menu bar host) and install it to ~/Applications.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+[ -f "$ROOT/link/out/macos/libmagilink.a" ] || "$ROOT/link/build.sh"
 cd "$ROOT/host"
 swift build -c release
 APP="$ROOT/build/MagiHost.app"

@@ -9,6 +9,8 @@ struct SavedHost: Codable, Identifiable, Equatable {
     var port: Int
     var token: String
     var lastGoodAddress: String?
+    /// MagiHost's remote ID: lets the phone reach the Mac from any network.
+    var nodeId: String?
 
     /// Parses `magicontrol://pair?name=..&a=ip1,ip2&p=7788&t=token`.
     static func fromPairingURL(_ url: URL) -> SavedHost? {
@@ -16,11 +18,12 @@ struct SavedHost: Codable, Identifiable, Equatable {
               let comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
         var q: [String: String] = [:]
         for item in comps.queryItems ?? [] { q[item.name] = item.value }
-        guard let token = q["t"], !token.isEmpty, let a = q["a"] else { return nil }
-        let addrs = a.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-        guard !addrs.isEmpty else { return nil }
+        guard let token = q["t"], !token.isEmpty else { return nil }
+        let addrs = (q["a"] ?? "").split(separator: ",").map { String($0).trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        let node = q["n"].flatMap { $0.isEmpty ? nil : $0 }
+        guard !addrs.isEmpty || node != nil else { return nil }
         return SavedHost(id: UUID(), name: q["name"] ?? "Mac", addresses: addrs,
-                         port: Int(q["p"] ?? "") ?? 7788, token: token, lastGoodAddress: nil)
+                         port: Int(q["p"] ?? "") ?? 7788, token: token, lastGoodAddress: nil, nodeId: node)
     }
 }
 
@@ -66,6 +69,9 @@ final class HostConnection: ObservableObject {
     @Published private(set) var rttMs: Int?
     /// This phone's address as the host sees it.
     @Published private(set) var peerIP: String?
+    /// How we reach the Mac right now: "局域网", "远程 · 直连" or "远程 · 中继".
+    @Published private(set) var route: String?
+    private var viaTunnel = false
 
     var onHostUpdated: ((SavedHost) -> Void)?
 
@@ -123,13 +129,29 @@ final class HostConnection: ObservableObject {
         state = .connecting
         let gen = generation
         let addrs = orderedAddresses
+        let node = host.nodeId
         Task { @MainActor in
+            let remote: Task<Int, Error>? = node.map { id in Task { try await RemoteTunnel.open(id) } }
             for addr in addrs {
                 guard gen == self.generation, self.wantConnected else { return }
-                if await self.tryAddress(addr, gen: gen) { return }
+                if await self.tryAddress(addr, port: self.host.port, remote: false, gen: gen) { return }
+            }
+            var why = ""
+            if let remote {
+                do {
+                    let port = try await remote.value
+                    guard gen == self.generation, self.wantConnected else { return }
+                    if await self.tryAddress("127.0.0.1", port: port, remote: true, gen: gen) { return }
+                } catch {
+                    why = error.localizedDescription
+                }
             }
             guard gen == self.generation else { return }
-            self.state = .failed("连不上 \(self.host.name)。请确认 Mac 上 MagiHost 正在运行，并且手机和 Mac 在同一网络（或都在 Tailscale 上）。")
+            if node == nil {
+                self.state = .failed("连不上 \(self.host.name)。请确认 Mac 上 MagiHost 正在运行、手机和 Mac 在同一网络。连上一次后，以后在任何网络都能远程连接。")
+            } else {
+                self.state = .failed("连不上 \(self.host.name)。请确认 Mac 开着、没有睡眠、MagiHost 在运行，并且能上网。" + (why.isEmpty ? "" : "\n（\(why)）"))
+            }
             self.scheduleRetry()
         }
     }
@@ -138,8 +160,8 @@ final class HostConnection: ObservableObject {
         addr.contains(":") && !addr.contains(".") ? "[\(addr)]" : addr
     }
 
-    private func tryAddress(_ addr: String, gen: Int) async -> Bool {
-        guard let url = URL(string: "ws://\(hostPart(addr)):\(host.port)/") else { return false }
+    private func tryAddress(_ addr: String, port: Int, remote: Bool, gen: Int) async -> Bool {
+        guard let url = URL(string: "ws://\(hostPart(addr)):\(port)/") else { return false }
         let t = session.webSocketTask(with: url)
         t.maximumMessageSize = 16 * 1024 * 1024
         task = t
@@ -147,7 +169,8 @@ final class HostConnection: ObservableObject {
         let hello: [String: Any] = ["t": "hello", "token": host.token, "client": "ios"]
         do {
             try await t.send(.string(Self.json(hello)))
-            let first = try await withTimeout(seconds: 4) { try await t.receive() }
+            // LAN addresses fail fast when we're away; the remote tunnel is already up by now.
+            let first = try await withTimeout(seconds: remote ? 10 : (host.nodeId == nil ? 4 : 2.5)) { try await t.receive() }
             guard gen == generation else { t.cancel(); return false }
             guard case .string(let s) = first, let obj = Self.parse(s) else { t.cancel(); return false }
             if obj["t"] as? String == "error" {
@@ -156,14 +179,21 @@ final class HostConnection: ObservableObject {
                 return true // don't try other addresses with a bad token
             }
             guard obj["t"] as? String == "welcome" else { t.cancel(); return false }
-            peerIP = (obj["you"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            if !remote { peerIP = (obj["you"] as? String).flatMap { $0.isEmpty ? nil : $0 } }
+            if let n = obj["node"] as? String, !n.isEmpty, n != host.nodeId {
+                // Learned the Mac's remote ID: from now on it's reachable from any network.
+                host.nodeId = n
+                onHostUpdated?(host)
+            }
         } catch {
             t.cancel()
             return false
         }
         state = .connected
         retryDelay = 1
-        if host.lastGoodAddress != addr {
+        viaTunnel = remote
+        updateRoute()
+        if !remote, host.lastGoodAddress != addr {
             host.lastGoodAddress = addr
             onHostUpdated?(host)
         }
@@ -213,7 +243,17 @@ final class HostConnection: ObservableObject {
         pingTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.send(["t": "ping", "ts": Date().timeIntervalSince1970 * 1000])
+                self?.updateRoute()
             }
+        }
+    }
+
+    private func updateRoute() {
+        guard viaTunnel, let id = host.nodeId else { route = "局域网"; return }
+        switch RemoteTunnel.route(id)?.0 {
+        case .direct: route = "远程 · 直连"
+        case .relay: route = "远程 · 中继"
+        case nil: route = "远程"
         }
     }
 
@@ -402,6 +442,7 @@ final class AppStore: ObservableObject {
     }
 
     func reconnectAll() {
+        RemoteTunnel.networkChanged()
         for c in connections.values { c.connect() }
     }
 

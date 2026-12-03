@@ -23,6 +23,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             Log.info("server failed: \(error)")
             alert("无法监听端口 \(config.port)：\(error.localizedDescription)")
         }
+        RemoteLink.start(port: config.port)
         Hub.shared.add(MacTarget())
         WDABuild.killOrphans()
         IPhoneManager.shared.start()
@@ -57,6 +58,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(item)
         }
         menu.addItem(.separator())
+        let remote = RemoteLink.id == nil ? (RemoteLink.error == nil ? "🟡 远程访问：启动中" : "🔴 远程访问：失败")
+            : RemoteLink.online ? "🌐 远程访问：已开启（任何网络都能连）" : "🟡 远程访问：正在连接中继…"
+        menu.addItem(withTitle: remote, action: nil, keyEquivalent: "")
+        menu.addItem(.separator())
         menu.addItem(withTitle: "显示配对二维码…", action: #selector(showPairing), keyEquivalent: "p").target = self
         if !CGPreflightScreenCaptureAccess() || !AXIsProcessTrusted() {
             menu.addItem(withTitle: "授予屏幕录制 / 辅助功能权限…", action: #selector(grant), keyEquivalent: "").target = self
@@ -87,7 +92,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             URLQueryItem(name: "a", value: NetInfo.addresses().joined(separator: ",")),
             URLQueryItem(name: "p", value: String(c.port)),
             URLQueryItem(name: "t", value: c.token),
-        ]
+        ] + (RemoteLink.id.map { [URLQueryItem(name: "n", value: $0)] } ?? [])
         return comps.string!
     }
 
@@ -109,7 +114,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         img.imageScaling = .scaleProportionallyUpOrDown
         img.widthAnchor.constraint(equalToConstant: 280).isActive = true
         img.heightAnchor.constraint(equalToConstant: 280).isActive = true
-        let hint = NSTextField(wrappingLabelWithString: "扫码后会打开 MagiControl App 并自动添加这台 Mac。\n地址：\(NetInfo.addresses().joined(separator: "  "))")
+        let hint = NSTextField(wrappingLabelWithString: "扫码后会打开 MagiControl App 并自动添加这台 Mac。离开家里的网络也能远程连接。\n地址：\(NetInfo.addresses().joined(separator: "  "))")
         hint.font = .systemFont(ofSize: 11)
         hint.textColor = .secondaryLabelColor
         hint.alignment = .center

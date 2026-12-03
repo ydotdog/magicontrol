@@ -366,6 +366,10 @@ struct HostsView: View {
                                 stateLabel(store.connections[h.id]?.state)
                             }
                             Text(h.addresses.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary)
+                            if h.nodeId != nil {
+                                Label(store.connections[h.id]?.route ?? "支持远程连接（任何网络）", systemImage: "globe")
+                                    .font(.caption).foregroundStyle(.green)
+                            }
                         }
                         .swipeActions { Button("删除", role: .destructive) { store.remove(h.id) } }
                     }
@@ -389,7 +393,7 @@ struct HostsView: View {
                     Button("添加") {
                         let addrs = address.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
                         store.add(SavedHost(id: UUID(), name: name.isEmpty ? "Mac" : name, addresses: addrs,
-                                            port: Int(port) ?? 7788, token: token, lastGoodAddress: nil))
+                                            port: Int(port) ?? 7788, token: token, lastGoodAddress: nil, nodeId: nil))
                         dismiss()
                     }.disabled(address.isEmpty || token.isEmpty)
                 }

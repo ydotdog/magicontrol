@@ -24,3 +24,7 @@ targets:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         GENERATE_INFOPLIST_FILE: NO
         INFOPLIST_FILE: MagiControl/Info.plist
+        # magilink (Rust, built by link/build.sh): reach the Mac from any network.
+        SWIFT_INCLUDE_PATHS: $(SRCROOT)/../link/include
+        LIBRARY_SEARCH_PATHS: $(SRCROOT)/../link/out/ios
+        OTHER_LDFLAGS: ["-lmagilink", "-lresolv", "-framework", "SystemConfiguration", "-framework", "Security"]

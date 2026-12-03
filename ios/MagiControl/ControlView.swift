@@ -80,6 +80,7 @@ struct ControlView: View {
                 HStack(spacing: 6) {
                     Circle().fill(connection.state == .connected ? Color.green : Color.orange).frame(width: 6, height: 6)
                     Text("\(controller.fps) fps")
+                    if let route = connection.route { Text(route) }
                     if let rtt = connection.rttMs { Text("网络 \(rtt) ms") }
                     Text(quality.label)
                 }
