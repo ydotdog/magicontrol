@@ -6,12 +6,22 @@ struct DeviceRecord: Equatable {
     var model: String
     var transport: String   // wired | localNetwork
     var reachable: Bool
+    var tunnelIP: String? = nil   // CoreDevice tunnel address (IPv6), reachable wired or wireless
+
+    /// Equality ignoring the tunnel address (which churns as tunnels come and go).
+    func sameDevice(_ o: DeviceRecord) -> Bool {
+        udid == o.udid && name == o.name && model == o.model && transport == o.transport && reachable == o.reachable
+    }
+}
+
+func hostURL(_ host: String, _ port: Int) -> URL {
+    URL(string: host.contains(":") ? "http://[\(host)]:\(port)" : "http://\(host):\(port)")!
 }
 
 /// An iPhone/iPad driven through WebDriverAgent, launched by `xcodebuild test-without-building`.
 final class IPhoneTarget: Target {
     let id: String
-    private(set) var record: DeviceRecord
+    var record: DeviceRecord
     private let index: Int
     private var status = "starting"
     private var detail = "正在启动 WDA…"
@@ -57,7 +67,16 @@ final class IPhoneTarget: Target {
 
     func update(record r: DeviceRecord) {
         let becameReachable = r.reachable && !record.reachable
+        let transportChanged = r.transport != record.transport
         record = r
+        if transportChanged && enabled && wda != nil {
+            Log.info("[\(r.name)] transport -> \(r.transport), re-probing endpoint")
+            Task {
+                if let url = await self.probeExisting() {
+                    hubQueue.async { if self.wda?.base != url { self.teardownStream(); self.connect(url) } }
+                }
+            }
+        }
         if !r.reachable && wda == nil && runner == nil && enabled {
             set("offline", "设备不在线")
         }
@@ -90,7 +109,15 @@ final class IPhoneTarget: Target {
 
     private var portBase: Int { 18200 + index * 10 }
 
+    private func currentTunnelIP() -> String? {
+        IPhoneManager.listDevices().first { $0.udid == record.udid }?.tunnelIP
+    }
+
     private func probeExisting() async -> URL? {
+        if let t = currentTunnelIP() {
+            let url = hostURL(t, 8100)
+            if await WDAClient(base: url).status() { return url }
+        }
         if record.transport == "wired" {
             startProxy()
             let url = URL(string: "http://127.0.0.1:\(portBase)")!
@@ -100,7 +127,7 @@ final class IPhoneTarget: Target {
             }
         }
         if let ip = WDABuild.lastKnownIP[record.udid] {
-            let url = URL(string: "http://\(ip):8100")!
+            let url = hostURL(ip, 8100)
             if await WDAClient(base: url).status() { return url }
         }
         return nil
@@ -118,6 +145,7 @@ final class IPhoneTarget: Target {
     }
 
     private func spawnRunner(_ xctestrun: String) {
+        guard runner == nil, enabled, !stopped else { launching = false; return }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/xcodebuild")
         p.arguments = ["test-without-building", "-xctestrun", xctestrun,
@@ -139,10 +167,19 @@ final class IPhoneTarget: Target {
                 lineBuf = String(lineBuf[lineBuf.index(after: nl)...])
                 self?.runnerOutput(line)
             }
+            // The ServerURL line may arrive without a trailing newline for a long time.
+            if lineBuf.contains("<-ServerURLHere") {
+                self?.runnerOutput(lineBuf)
+                lineBuf = ""
+            }
         }
         p.terminationHandler = { [weak self] proc in
             try? logHandle?.close()
-            hubQueue.async { self?.runnerExited(code: proc.terminationStatus) }
+            hubQueue.async {
+                // Ignore exits of runners we've already replaced/shut down.
+                guard let self, self.runner === proc else { return }
+                self.runnerExited(code: proc.terminationStatus)
+            }
         }
         do {
             try p.run()
@@ -190,8 +227,13 @@ final class IPhoneTarget: Target {
             candidates.append(u)
             if let host = u.host { WDABuild.lastKnownIP[record.udid] = host }
         }
+        var attempt = 0
         for _ in 0..<10 {
-            for c in candidates where await WDAClient(base: c).status() {
+            var round = candidates
+            if let t = currentTunnelIP() { round.insert(hostURL(t, 8100), at: 0) }
+            if attempt == 0 || attempt == 9 { Log.info("[\(record.name)] probing \(round.map(\.absoluteString))") }
+            attempt += 1
+            for c in round where await WDAClient(base: c).status() {
                 hubQueue.async { self.connect(c) }
                 return
             }
@@ -204,7 +246,8 @@ final class IPhoneTarget: Target {
         let client = WDAClient(base: url)
         wda = client
         let isLocal = url.host == "127.0.0.1"
-        mjpegBase = URL(string: isLocal ? "http://127.0.0.1:\(portBase + 1)" : "http://\(url.host ?? ""):9100")
+        mjpegBase = isLocal ? URL(string: "http://127.0.0.1:\(portBase + 1)") : hostURL(url.host ?? "", 9100)
+        Log.info("[\(record.name)] using WDA at \(url.absoluteString)")
         retryDelay = 5
         Task {
             do {
@@ -271,6 +314,7 @@ final class IPhoneTarget: Target {
         teardownStream()
         sizeTimer?.cancel(); sizeTimer = nil
         runner?.terminate(); runner = nil
+        launching = false
         proxy?.terminate(); proxy = nil
         wda = nil
         launching = false
@@ -305,19 +349,25 @@ final class IPhoneTarget: Target {
     }
 
     private var currentLive = false
+    private var mjpegFailures = 0
 
     private func startReader() {
         guard let base = mjpegBase else { return }
         let r = MJPEGReader(onFrame: { [weak self] jpeg in
             guard let self else { return }
+            if self.mjpegFailures != 0 { hubQueue.async { self.mjpegFailures = 0 } }
             Hub.shared.publish(Frame(targetId: self.id, jpeg: jpeg, live: self.currentLive))
         }, onEnd: { [weak self] err in
             hubQueue.async {
                 guard let self else { return }
                 self.reader = nil
                 if self.demand != .none && self.wda != nil {
-                    Log.info("[\(self.record.name)] mjpeg ended \(String(describing: err)), reconnecting")
-                    hubQueue.asyncAfter(deadline: .now() + 1) { if self.reader == nil, self.demand != .none { self.startReader() } }
+                    self.mjpegFailures += 1
+                    let delay = min(Double(self.mjpegFailures), 10)
+                    if self.mjpegFailures <= 3 || self.mjpegFailures % 20 == 0 {
+                        Log.info("[\(self.record.name)] mjpeg ended (\(err?.localizedDescription ?? "eof")), retry #\(self.mjpegFailures) in \(Int(delay))s")
+                    }
+                    hubQueue.asyncAfter(deadline: .now() + delay) { if self.reader == nil, self.demand != .none { self.startReader() } }
                 }
             }
         })
@@ -414,6 +464,12 @@ final class IPhoneTarget: Target {
 
 enum WDABuild {
     static var lastKnownIP: [String: String] = [:]
+
+    /// Kill WDA runners / proxies left behind by a previous MagiHost instance.
+    static func killOrphans() {
+        _ = Proc.run("/usr/bin/pkill", ["-f", "xcodebuild test-without-building -xctestrun .*MagiControl"], timeout: 5)
+        _ = Proc.run("/usr/bin/pkill", ["-f", "iproxy 18[0-9]{3}:8100"], timeout: 5)
+    }
 
     static var buildDir: URL { HostConfig.dir.appendingPathComponent("wda") }
 

@@ -24,6 +24,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             alert("无法监听端口 \(config.port)：\(error.localizedDescription)")
         }
         Hub.shared.add(MacTarget())
+        WDABuild.killOrphans()
         IPhoneManager.shared.start()
         Hub.shared.onChange = { [weak self] in self?.refreshIcon() }
 

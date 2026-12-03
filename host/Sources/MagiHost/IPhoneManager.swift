@@ -32,7 +32,7 @@ final class IPhoneManager {
         hubQueue.async {
             for r in records {
                 if let t = self.targets[r.udid] {
-                    if t.record != r { t.update(record: r) }
+                    if !t.record.sameDevice(r) { t.update(record: r) } else { t.record.tunnelIP = r.tunnelIP }
                 } else {
                     let enabled = !self.config.disabledDevices.contains(r.udid)
                     let t = IPhoneTarget(record: r, index: self.nextIndex, enabled: enabled)
@@ -47,7 +47,7 @@ final class IPhoneManager {
     }
 
     static func listDevices() -> [DeviceRecord] {
-        let out = FileManager.default.temporaryDirectory.appendingPathComponent("magicontrol-devices-\(getpid()).json")
+        let out = FileManager.default.temporaryDirectory.appendingPathComponent("magicontrol-devices-\(UUID().uuidString).json")
         defer { try? FileManager.default.removeItem(at: out) }
         Proc.run("/usr/bin/xcrun", ["devicectl", "list", "devices", "--json-output", out.path, "--quiet"], timeout: 30)
         guard let data = try? Data(contentsOf: out),
@@ -69,7 +69,8 @@ final class IPhoneManager {
                 name: dp["name"] as? String ?? "iPhone",
                 model: hw["marketingName"] as? String ?? (hw["productType"] as? String ?? "iPhone"),
                 transport: cp["transportType"] as? String ?? "localNetwork",
-                reachable: tunnel != "unavailable"))
+                reachable: tunnel != "unavailable",
+                tunnelIP: tunnel == "connected" ? cp["tunnelIPAddress"] as? String : nil))
         }
         return records
     }

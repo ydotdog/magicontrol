@@ -9,6 +9,7 @@ final class WDAClient {
     init(base: URL) {
         self.base = base
         let cfg = URLSessionConfiguration.ephemeral
+        cfg.connectionProxyDictionary = [:]  // never route device traffic through a system proxy
         cfg.timeoutIntervalForRequest = 15
         cfg.httpMaximumConnectionsPerHost = 4
         http = URLSession(configuration: cfg)
@@ -138,6 +139,7 @@ final class MJPEGReader: NSObject, URLSessionDataDelegate {
 
     func start(_ url: URL) {
         let cfg = URLSessionConfiguration.ephemeral
+        cfg.connectionProxyDictionary = [:]  // never route device traffic through a system proxy
         cfg.timeoutIntervalForRequest = 20
         cfg.timeoutIntervalForResource = .infinity
         session = URLSession(configuration: cfg, delegate: self, delegateQueue: queue)
@@ -152,10 +154,27 @@ final class MJPEGReader: NSObject, URLSessionDataDelegate {
         session = nil
     }
 
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        // URLSession splits multipart/x-mixed-replace itself and calls this once per part.
+        flushRawJPEG()
+        completionHandler(.allow)
+    }
+
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         buffer.append(data)
-        parse()
+        if buffer.starts(with: [0xFF, 0xD8]) {
+            // Part bodies delivered without part headers: a complete JPEG ends with EOI.
+            if buffer.count > 4, buffer[buffer.endIndex - 2] == 0xFF, buffer[buffer.endIndex - 1] == 0xD9 { flushRawJPEG() }
+        } else {
+            parse()
+        }
         if buffer.count > 8 * 1024 * 1024 { buffer.removeAll() }
+    }
+
+    private func flushRawJPEG() {
+        if buffer.starts(with: [0xFF, 0xD8]), buffer.count > 4 { onFrame(buffer) }
+        buffer = Data()
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
