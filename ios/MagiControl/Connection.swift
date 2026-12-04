@@ -193,9 +193,12 @@ final class HostConnection: ObservableObject {
     /// frozen picture.
     private func verify() {
         let gen = generation
-        send(["t": "ping", "ts": Date().timeIntervalSince1970 * 1000])
+        let sent = Date()
+        send(["t": "ping", "ts": sent.timeIntervalSince1970 * 1000])
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-            guard let self, gen == self.generation, self.state == .connected, self.router.silence > 1.4 else { return }
+            // Dead only if nothing at all (not even the pong) arrived since the ping went out.
+            guard let self, gen == self.generation, self.state == .connected,
+                  self.router.silence >= Date().timeIntervalSince(sent) else { return }
             self.dropped()
         }
     }
