@@ -4,8 +4,8 @@
 
 ```
 iPhone（MagiControl App） ──WebSocket──▶ Mac（MagiHost 菜单栏程序）
-                                          ├─ 本机屏幕：ScreenCaptureKit 截屏 + CGEvent 注入鼠标键盘
-                                          └─ 其他 iPhone：appium/WebDriverAgent（MJPEG 画面 + 触控/按键）
+                                          ├─ 本机屏幕：ScreenCaptureKit 采集 + 硬件视频编码 + CGEvent 注入鼠标键盘
+                                          └─ 其他 iPhone：appium/WebDriverAgent（MJPEG 画面转视频流 + 触控/按键）
 ```
 
 - **Mac**：实时画面，点击 / 右键 / 拖拽 / 双指滚动，触控板模式，键盘（支持中文输入法和组合键），常用快捷键
@@ -46,20 +46,27 @@ MagiHost 菜单栏 › **显示配对二维码**，用控制端 iPhone 的相机
 
 ## 远程使用
 
-默认走局域网。不在一个网络时，两边都装 [Tailscale](https://tailscale.com)，MagiHost 会自动把 Tailscale 地址放进配对码，App 会依次尝试各个地址。
+同一个局域网里直连。不在一个网络时，App 会自动改走内置的加密隧道（`link/`，基于 iroh）：能打洞就点对点直连，否则经公共中继转发，全程端到端加密，不需要账号，也不需要另装 VPN。连接时所有局域网地址同时尝试，隧道在后台一并建立，谁先通用谁。
+
+## 画面传输
+
+- 支持的 App 走**视频流**：HEVC（不支持时用 H.264），VideoToolbox 硬件低延迟编码，只在需要时发关键帧；App 端硬件解码后立即显示。
+- 每一帧 App 都会回执。主机据此判断对方是否跟得上：跟不上就停发并降低码率，追上后从一个关键帧恢复，延迟不会越积越多。
+- 被控 iPhone 的 MJPEG 画面由主机转成同样的视频流（原始 MJPEG 有 50–90 Mbps，转码后几 Mbps）。
+- 旧版 App 或编码器不可用时自动退回 JPEG 流；首页缩略图一直是低频 JPEG。
 
 ## 已知限制
 
 - Mac 合盖或进入锁屏后无法控制。连接期间 MagiHost 会阻止系统睡眠。
-- 被控 iPhone 设了锁屏密码时，无法远程解锁；WDA 启动时 iPhone 需要是解锁状态。
-- 连接是 `ws://` + 随机配对码，没有 TLS，请只在可信局域网或 Tailscale 里使用。
-- 远端画面是 JPEG 流：局域网里很流畅，跨网络时可以在 App 里调成“流畅”画质。
+- 被控 iPhone 设了锁屏密码时，需要先在 App 里保存一次密码（存在这台 Mac 的钥匙串里），之后主机会自动解锁。
+- 局域网连接是 `ws://` + 随机配对码，没有 TLS，请只在可信局域网里使用；跨网络走的隧道是加密的。
 
 ## 目录
 
 - `host/`：MagiHost（Swift Package，macOS 14+）
 - `ios/`：MagiControl App（SwiftUI，iOS 17+，用 xcodegen 生成工程）
 - `vendor/WebDriverAgent`：appium/WebDriverAgent（子模块）
+- `link/`：远程隧道（Rust + iroh，`link/build.sh` 生成两端用的静态库）
 - `scripts/`：构建脚本
 
 日志：`~/Library/Logs/MagiControl/host.log`、`~/Library/Application Support/MagiControl/wda-<UDID>.log`
