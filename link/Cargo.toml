@@ -12,7 +12,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync"
 anyhow = "1"
 
 [profile.release]
-opt-level = "z"
+# Speed over size: every video frame of a remote session is encrypted and forwarded in here.
+opt-level = 3
 lto = true
 codegen-units = 1
 strip = true

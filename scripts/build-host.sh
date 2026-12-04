@@ -4,6 +4,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 [ -f "$ROOT/link/out/macos/libmagilink.a" ] || "$ROOT/link/build.sh"
 cd "$ROOT/host"
+# SwiftPM does not notice a rebuilt libmagilink.a, so relink whenever the library is newer.
+[ "$ROOT/link/out/macos/libmagilink.a" -nt .build/release/MagiHost ] && rm -f .build/release/MagiHost
 swift build -c release
 APP="$ROOT/build/MagiHost.app"
 rm -rf "$APP"

@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use iroh::endpoint::{presets, Connection, RecvStream, SendStream};
 use iroh::{Endpoint, EndpointId, SecretKey};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Runtime;
 
@@ -47,15 +47,18 @@ fn write_c(s: &str, out: *mut c_char, cap: usize) {
 }
 
 /// Pipe a QUIC stream pair and a TCP stream in both directions until both sides finish.
-async fn pipe(mut send: SendStream, mut recv: RecvStream, tcp: TcpStream) {
+async fn pipe(mut send: SendStream, recv: RecvStream, tcp: TcpStream) {
     let _ = tcp.set_nodelay(true);
-    let (mut r, mut w) = tcp.into_split();
+    let (r, mut w) = tcp.into_split();
+    // 64 KB buffers: a video key frame goes through in a few reads instead of dozens.
+    let mut r = BufReader::with_capacity(64 * 1024, r);
+    let mut recv = BufReader::with_capacity(64 * 1024, recv);
     let up = async {
-        let _ = tokio::io::copy(&mut r, &mut send).await;
+        let _ = tokio::io::copy_buf(&mut r, &mut send).await;
         let _ = send.finish();
     };
     let down = async {
-        let _ = tokio::io::copy(&mut recv, &mut w).await;
+        let _ = tokio::io::copy_buf(&mut recv, &mut w).await;
         let _ = w.shutdown().await;
     };
     tokio::join!(up, down);
