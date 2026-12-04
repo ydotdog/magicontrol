@@ -17,7 +17,9 @@ if [ -z "${PROFILE:-}" ]; then
     if [ "$appid" = "$TEAM_ID.*" ] || [ "$appid" = "$TEAM_ID.$BUNDLE" ]; then PROFILE="$f"; fi
   done
 fi
-[ -n "${PROFILE:-}" ] || { echo "No dev profile for $TEAM_ID found; pass PROFILE=."; exit 1; }
+[ -n "${PROFILE:-}" ] || { echo "No development provisioning profile for team $TEAM_ID covers this app."
+  echo "  Paid developer account: open any iOS project in Xcode once with your team (automatic signing) so the wildcard profile is downloaded."
+  echo "  Free Apple ID: create an empty iOS app in Xcode with a bundle ID of your own, run it once on the iPhone, then pass that ID: APP_BUNDLE_ID=your.bundle.id scripts/build-ios.sh ..."; exit 1; }
 
 [ -f "$ROOT/link/out/ios/libmagilink.a" ] || "$ROOT/link/build.sh"
 cd "$ROOT/ios"

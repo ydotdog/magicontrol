@@ -1,0 +1,226 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MagiControl：用 iPhone 和 AI 操作你的 Mac、iPhone 和安卓手机</title>
+<meta name="description" content="MagiControl 让你用一台 iPhone 远程控制 Mac、其他 iPhone 和安卓手机，也能让 Claude、ChatGPT 等 AI 替你看屏幕、动手操作。自己部署，端到端加密，不需要账号。">
+<link rel="icon" href="icon.png">
+<style>
+:root{
+  --bg:#fbfaff;--card:#fff;--ink:#1c1830;--soft:#5d5877;--line:#e7e3f5;--accent:#6a45e8;--accent-ink:#fff;
+  --tint:#f1edff;--code:#f5f3fc;--ok:#1d8a5b;--warn:#a25b00;
+}
+@media (prefers-color-scheme:dark){:root{
+  --bg:#110f1c;--card:#1a1729;--ink:#efecfb;--soft:#a9a3c4;--line:#2c2842;--accent:#9b82ff;--accent-ink:#14102a;
+  --tint:#211c38;--code:#15121f;--ok:#57c796;--warn:#e2a04c;
+}}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.7 -apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",system-ui,sans-serif;-webkit-font-smoothing:antialiased}
+a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
+.wrap{max-width:980px;margin:0 auto;padding:0 22px}
+nav{position:sticky;top:0;z-index:5;background:color-mix(in srgb,var(--bg) 88%,transparent);backdrop-filter:blur(12px);border-bottom:1px solid var(--line)}
+nav .wrap{display:flex;align-items:center;gap:18px;height:56px}
+nav .brand{display:flex;align-items:center;gap:9px;font-weight:700;color:var(--ink)}
+nav .brand img{width:28px;height:28px;border-radius:7px}
+nav .links{margin-left:auto;display:flex;gap:18px;font-size:14.5px;overflow-x:auto;white-space:nowrap}
+nav .links a{color:var(--soft)}
+header{padding:72px 0 44px;text-align:center}
+header img{width:104px;height:104px;border-radius:24px;box-shadow:0 14px 40px rgba(106,69,232,.28)}
+h1{font-size:clamp(30px,5.4vw,46px);line-height:1.22;margin:26px 0 14px;letter-spacing:-.01em}
+header p{font-size:18.5px;color:var(--soft);max-width:660px;margin:0 auto}
+.cta{display:flex;gap:12px;justify-content:center;flex-wrap:wrap;margin-top:30px}
+.btn{display:inline-block;padding:11px 22px;border-radius:999px;font-weight:600;font-size:15.5px;border:1px solid var(--line);color:var(--ink);background:var(--card)}
+.btn.main{background:var(--accent);color:var(--accent-ink);border-color:var(--accent)}
+.btn:hover{text-decoration:none;filter:brightness(1.06)}
+section{padding:46px 0;border-top:1px solid var(--line)}
+h2{font-size:27px;line-height:1.3;margin:0 0 8px}
+h3{font-size:18px;margin:0 0 6px}
+.lead{color:var(--soft);margin:0 0 26px;max-width:720px}
+.grid{display:grid;gap:16px;grid-template-columns:repeat(auto-fit,minmax(250px,1fr))}
+.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:20px 22px}
+.card p,.card ul{margin:6px 0 0;color:var(--soft);font-size:15px}
+.card ul{padding-left:19px}
+.tag{display:inline-block;font-size:12.5px;font-weight:600;color:var(--accent);background:var(--tint);border-radius:999px;padding:2px 10px;margin-bottom:10px}
+.flow{display:flex;flex-wrap:wrap;gap:10px;align-items:stretch;margin-top:6px}
+.node{flex:1 1 180px;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px 16px;font-size:14.5px}
+.node b{display:block;font-size:15.5px}
+.node span{color:var(--soft)}
+.arrow{align-self:center;color:var(--soft);font-size:20px}
+@media(max-width:640px){.arrow{flex-basis:100%;text-align:center;transform:rotate(90deg)}}
+pre{background:var(--code);border:1px solid var(--line);border-radius:12px;padding:14px 16px;overflow-x:auto;font:13.5px/1.65 ui-monospace,SFMono-Regular,Menlo,monospace;margin:12px 0}
+code{font:13.5px ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--code);border-radius:5px;padding:1px 5px}
+pre code{background:none;padding:0}
+.c{color:var(--soft)}
+ol.steps{list-style:none;padding:0;margin:0;counter-reset:s}
+ol.steps>li{counter-increment:s;position:relative;padding:0 0 26px 50px}
+ol.steps>li::before{content:counter(s);position:absolute;left:0;top:0;width:32px;height:32px;border-radius:50%;background:var(--accent);color:var(--accent-ink);font-weight:700;display:grid;place-items:center;font-size:15px}
+ol.steps>li:not(:last-child)::after{content:"";position:absolute;left:15.5px;top:38px;bottom:6px;width:1px;background:var(--line)}
+ol.steps p{margin:4px 0;color:var(--soft)}
+ol.steps ul{color:var(--soft);padding-left:19px;margin:6px 0}
+.note{border-left:3px solid var(--accent);background:var(--tint);padding:12px 16px;border-radius:0 12px 12px 0;font-size:15px;margin:16px 0}
+.note.warn{border-color:var(--warn)}
+table{width:100%;border-collapse:collapse;font-size:15px;background:var(--card);border:1px solid var(--line);border-radius:14px;overflow:hidden}
+th,td{text-align:left;padding:11px 16px;border-bottom:1px solid var(--line);vertical-align:top}
+tr:last-child td{border-bottom:0}
+th{font-size:13.5px;color:var(--soft);font-weight:600}
+td:first-child{white-space:nowrap;font-weight:600}
+.scroll{overflow-x:auto}
+details{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px 18px;margin:10px 0}
+summary{cursor:pointer;font-weight:600}
+details p{color:var(--soft);margin:8px 0 2px;font-size:15px}
+footer{padding:34px 0 60px;border-top:1px solid var(--line);color:var(--soft);font-size:14px;text-align:center}
+</style>
+</head>
+<body>
+
+<nav><div class="wrap">
+  <a class="brand" href="#top"><img src="icon.png" alt="">MagiControl</a>
+  <div class="links">
+    <a href="#features">功能</a><a href="#ai">AI 接入</a><a href="#install">安装</a><a href="#cloud">云端对话</a><a href="#safety">安全</a><a href="#faq">常见问题</a>
+  </div>
+</div></nav>
+
+<header id="top"><div class="wrap">
+  <img src="icon.png" alt="MagiControl 图标">
+  <h1>用一台 iPhone，也让 AI，<br>操作你的 Mac 和所有手机</h1>
+  <p>MagiControl 把你的 Mac、其他 iPhone 和安卓手机变成随时能看、能点、能打字的远程屏幕。Claude、ChatGPT 这些 AI 也能接进来，替你看屏幕、动手把事情做完。自己部署，不需要注册账号。</p>
+  <div class="cta">
+    <a class="btn main" href="#install">开始安装</a>
+    <a class="btn" href="https://github.com/ydotdog/magicontrol">GitHub 源码</a>
+  </div>
+</div></header>
+
+<section id="features"><div class="wrap">
+  <h2>能控制什么</h2>
+  <p class="lead">一台 Mac 充当主机，接在它上面的设备都出现在 iPhone App 的首页里，带实时缩略图和 空闲 / 启动中 / 离线 状态。</p>
+  <div class="grid">
+    <div class="card"><span class="tag">Mac</span><h3>像坐在电脑前一样</h3>
+      <ul><li>实时画面，点击、右键、拖拽、双指滚动</li><li>触控板模式</li><li>键盘：中文输入法、组合键、常用快捷键</li></ul></div>
+    <div class="card"><span class="tag">iPhone</span><h3>另一台 iPhone</h3>
+      <ul><li>点按、长按、滑动、文字输入</li><li>主屏幕、多任务、控制中心、通知、音量、锁屏</li><li>保存过密码后可自动解锁</li></ul></div>
+    <div class="card"><span class="tag">安卓</span><h3>安卓手机，含折叠屏</h3>
+      <ul><li>手指怎么动，手机就怎么动</li><li>返回、主页、多任务、通知、音量、解锁</li><li>折叠屏可切换外屏 / 内屏</li><li>手机上不用装任何东西</li></ul></div>
+  </div>
+  <div class="grid" style="margin-top:16px">
+    <div class="card"><h3>在哪都能连</h3><p>同一个 Wi‑Fi 下直连；不在一个网络时自动改走内置的加密隧道，能点对点就直连，否则经中继转发。不用另装 VPN，不用公网 IP。</p></div>
+    <div class="card"><h3>画面跟手</h3><p>硬件编码的 HEVC / H.264 视频流，按网络状况自动调码率，卡住时丢帧而不是越积越慢。</p></div>
+    <div class="card"><h3>密码填充</h3><p>在手里的 iPhone 上用 Apple 密码或 1Password 自动填充，再把文字送到远端设备，不用在远端屏幕上敲密码。</p></div>
+  </div>
+</div></section>
+
+<section id="ai"><div class="wrap">
+  <h2>让 AI 替你操作</h2>
+  <p class="lead">MagiControl 自带一个 MCP 服务器（<code>magi-mcp</code>）。支持 MCP 的 AI 应用接上之后，就能看到你的设备列表、截图，并一步步点击、输入，或者把一整件事交给主机上的 Agent 去办。</p>
+  <div class="flow">
+    <div class="node"><b>AI 对话</b><span>Claude Code、Claude 桌面版、Codex、Cursor，或云端的 Claude / ChatGPT</span></div>
+    <div class="arrow">→</div>
+    <div class="node"><b>magi-mcp</b><span>把 AI 的工具调用翻译成设备操作，每个 AI 一张独立的通行证</span></div>
+    <div class="arrow">→</div>
+    <div class="node"><b>MagiHost（你的 Mac）</b><span>菜单栏程序，负责画面采集和输入</span></div>
+    <div class="arrow">→</div>
+    <div class="node"><b>设备</b><span>这台 Mac、连着的 iPhone 和安卓手机</span></div>
+  </div>
+  <div class="grid" style="margin-top:22px">
+    <div class="card"><h3>点一下就接好</h3><p>菜单栏 › AI 接入 › 一键接入 Claude Code / Claude 桌面版 / Codex / Cursor。通行证和应用配置都自动写好。</p></div>
+    <div class="card"><h3>每个 AI 一张通行证</h3><p>可以只给“查看”权限，也可以允许操作；是否允许解锁手机单独控制。随时在菜单里撤销，撤销后立刻断开。</p></div>
+    <div class="card"><h3>两种用法</h3><p>AI 自己看图一步步操作；或者用 <code>run_task</code> 把任务交给主机 Agent，需要你拿主意时问题会回到对话里。</p></div>
+  </div>
+  <div class="scroll" style="margin-top:22px"><table>
+    <tr><th>工具</th><th>作用</th></tr>
+    <tr><td>list_devices</td><td>列出能用的设备和状态</td></tr>
+    <tr><td>screenshot</td><td>看某台设备当前的屏幕</td></tr>
+    <tr><td>click · long_press · drag · scroll</td><td>点、长按、拖、滚动，每一步都返回操作后的截图</td></tr>
+    <tr><td>type_text · press_key · device_button</td><td>输入文字、按键盘组合键、按手机的主页 / 返回 / 音量等按键</td></tr>
+    <tr><td>run_task · get_task · answer_task · stop_task</td><td>把整件事交给主机 Agent，查看进度、回答它的提问、叫停</td></tr>
+  </table></div>
+</div></section>
+
+<section id="install"><div class="wrap">
+  <h2>安装</h2>
+  <p class="lead">目前从源码构建：iPhone App 没有上架 App Store，需要用你自己的 Apple ID 签名后装到手机上。</p>
+
+  <div class="scroll"><table>
+    <tr><th>你需要</th><th>说明</th></tr>
+    <tr><td>一台 Mac</td><td>macOS 14 或更新，Apple 芯片或 Intel 都可以。它是主机，要保持开机。</td></tr>
+    <tr><td>Xcode</td><td>在 Xcode › 设置 › 账户 里登录 Apple ID。只装主机、不装 iPhone App 的话，有命令行工具就够。</td></tr>
+    <tr><td>Rust</td><td>加密隧道和 magi-mcp 用 Rust 编写。<code>curl https://sh.rustup.rs -sSf | sh</code></td></tr>
+    <tr><td>Homebrew 工具</td><td><code>brew install xcodegen</code>；控制安卓再加 <code>android-platform-tools</code>；有线连 iPhone 再加 <code>libimobiledevice</code>。</td></tr>
+    <tr><td>付费开发者账号</td><td>只有<b>控制其他 iPhone</b>需要（要用通配描述文件给 WebDriverAgent 签名）。控制 Mac、安卓和 AI 接入不需要。</td></tr>
+  </table></div>
+
+  <ol class="steps" style="margin-top:30px">
+    <li><h3>下载并一键安装</h3>
+      <p>安装脚本会先检查缺什么并告诉你怎么补，然后构建并安装全部组件。</p>
+<pre><code>git clone --recursive https://github.com/ydotdog/magicontrol.git
+cd magicontrol
+./scripts/install.sh "我的 iPhone"     <span class="c"># 引号里是控制端 iPhone 的名字；只装主机就不带参数</span></code></pre>
+      <p>第一次构建要十几分钟。完成后 MagiHost 出现在菜单栏，MagiControl App 出现在 iPhone 上。</p></li>
+    <li><h3>给 MagiHost 授权</h3>
+      <p>在 系统设置 › 隐私与安全性 里打开两项，然后从菜单栏退出 MagiHost 再重新打开：</p>
+      <ul><li><b>屏幕与系统录音</b>：看到 Mac 的画面</li><li><b>辅助功能</b>：控制鼠标和键盘</li></ul></li>
+    <li><h3>配对</h3>
+      <p>菜单栏 › <b>显示配对二维码</b>，用 iPhone 的相机扫一下，MagiControl 会自动添加这台 Mac。</p></li>
+    <li><h3>接上要控制的手机（可选）</h3>
+      <ul>
+        <li><b>安卓</b>：开发者选项里打开 USB 调试，用数据线连 Mac 并在手机上点“允许”。连过一次后，同一个 Wi‑Fi 下拔线也能控制。</li>
+        <li><b>iPhone</b>：用数据线连 Mac 并信任这台电脑；打开 设置 › 隐私与安全性 › 开发者模式，以及 设置 › 开发者 › 启用 UI 自动化。</li>
+      </ul></li>
+    <li><h3>接入 AI（可选）</h3>
+      <p>菜单栏 › <b>AI 接入</b> › 选你用的应用，点一下。然后在那个应用里新开一个对话，直接说“看看我的 Mac 屏幕上现在是什么”。</p></li>
+  </ol>
+
+  <div class="note">想在<b>另一台电脑</b>上的 AI 应用里用：菜单栏 › AI 接入 › 手动新建接入，复制连接串；在那台电脑上执行 <code>magi-mcp save '连接串'</code>，再把 AI 应用的 MCP 命令指向 <code>magi-mcp</code>。它会自己走加密隧道连回你的 Mac。</div>
+</div></section>
+
+<section id="cloud"><div class="wrap">
+  <h2>在云端对话里用（Claude 网页版 / 手机 App、ChatGPT）</h2>
+  <p class="lead">云端的 AI 从厂商的服务器访问你，所以需要一个公网 HTTPS 地址。用一台 Linux 服务器当网关即可，你的 Mac 不需要暴露任何端口。</p>
+  <ol class="steps">
+    <li><h3>准备一台服务器和一个域名</h3>
+      <p>任意能 SSH 登录、有 sudo 权限的 Linux 服务器（x86_64 或 arm64），把一个域名解析到它。</p></li>
+    <li><h3>在 Mac 上执行一条命令</h3>
+<pre><code>./scripts/deploy-gateway.sh my-vps magi.example.com   <span class="c"># SSH 主机名 和 你的域名</span></code></pre>
+      <p>它会编译 Linux 版网关、为它发一张通行证、装成开机自启的服务，并接到 Caddy 后面自动申请 HTTPS 证书（服务器上已有 Caddy 就只加一个站点）。重复执行即升级。</p></li>
+    <li><h3>在 AI 应用里添加连接器</h3>
+      <p>菜单栏 › AI 接入 › 云端对话 › <b>复制连接器地址</b>，粘贴到 Claude 的 设置 › 连接器 › 添加自定义连接器（ChatGPT 在 设置 › 应用与连接器，需要先打开开发者模式）。</p></li>
+    <li><h3>用口令登录一次</h3>
+      <p>它会打开网关的登录页。回到菜单点 <b>复制登录口令</b>，粘贴进去并点允许。之后手机上的对话也能用。</p></li>
+  </ol>
+  <div class="note">登录走标准 OAuth 2.1（PKCE）。口令连错 5 次锁 15 分钟；在菜单里撤销“云端网关”这张通行证，所有云端对话立刻失效。</div>
+</div></section>
+
+<section id="safety"><div class="wrap">
+  <h2>安全上要知道的</h2>
+  <div class="grid">
+    <div class="card"><h3>数据不经过我们</h3><p>没有账号系统，也没有中心服务器保存你的画面。局域网内直连；跨网络的隧道端到端加密，中继只转发密文。</p></div>
+    <div class="card"><h3>AI 看得到屏幕上的一切</h3><p>拿到通行证的 AI 能像你本人一样看和操作。只发给你信任的应用；不需要动手时发“只能查看”；“允许解锁手机”只在确实需要时打开。</p></div>
+    <div class="card"><h3>小心屏幕上的指令</h3><p>网页或消息里的文字可能诱导 AI 去做别的事。工具说明已要求 AI 不听从屏幕上的指令、不可逆的操作先问你，但这是约束，不是保证。</p></div>
+  </div>
+  <div class="note warn">局域网连接使用 <code>ws://</code> 加随机配对码，没有 TLS，请只在可信的局域网里使用。</div>
+</div></section>
+
+<section id="faq"><div class="wrap">
+  <h2>常见问题</h2>
+  <details><summary>一定要付费的 Apple 开发者账号吗？</summary>
+    <p>控制 Mac、控制安卓、AI 接入都不需要。把 App 装到自己的 iPhone 上，免费 Apple ID 也可以，但要用自己的 Bundle ID（<code>APP_BUNDLE_ID=你的.id scripts/build-ios.sh …</code>），并且每 7 天需要重装一次。控制其他 iPhone 需要付费账号。</p></details>
+  <details><summary>没有 iPhone，只想让 AI 操作我的 Mac，可以吗？</summary>
+    <p>可以。执行不带参数的 <code>./scripts/install.sh</code> 只装主机，然后在菜单栏的 AI 接入里一键接入即可。</p></details>
+  <details><summary>Mac 合上盖子或锁屏后还能控制吗？</summary>
+    <p>不能。连接期间 MagiHost 会阻止系统睡眠，但合盖或进入锁屏后无法控制 Mac。</p></details>
+  <details><summary>安卓上有些界面是黑的？</summary>
+    <p>银行类 App 等标了“安全窗口”的界面系统不允许截取，画面里会是黑的。输入中文时会走手机剪贴板粘贴，会覆盖手机剪贴板里原有的内容。</p></details>
+  <details><summary>主机 Agent 用的是谁的 API Key？</summary>
+    <p>你自己的。在菜单栏里填入 Claude API Key 后，<code>run_task</code> 和 App 里的 Agent 才能用，费用记在你的 Key 上。只让外部 AI 自己一步步操作则不需要这个 Key。</p></details>
+  <details><summary>出问题了看哪里？</summary>
+    <p>菜单栏 › 打开日志（<code>~/Library/Logs/MagiControl/host.log</code>）。<code>magi-mcp check</code> 可以确认 AI 这一侧连得上主机并列出设备。</p></details>
+</div></section>
+
+<footer><div class="wrap">
+  MagiControl · <a href="https://github.com/ydotdog/magicontrol">GitHub</a><br>
+  安卓画面来自 <a href="https://github.com/Genymobile/scrcpy">scrcpy</a>，iPhone 控制基于 <a href="https://github.com/appium/WebDriverAgent">WebDriverAgent</a>，远程隧道基于 <a href="https://github.com/n0-computer/iroh">iroh</a>。
+</div></footer>
+
+</body>
+</html>

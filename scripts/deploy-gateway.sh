@@ -3,17 +3,23 @@
 # ChatGPT) can reach this Mac's devices:
 #
 #   ./scripts/deploy-gateway.sh <ssh-host> <domain>
-#   ./scripts/deploy-gateway.sh google-us-vps magi.example.com
+#   ./scripts/deploy-gateway.sh my-vps magi.example.com
 #
 # Run it on the Mac that runs MagiHost. The domain must already point at the server. It builds
 # magi-mcp for Linux, gives the gateway its own pass on this Mac, installs it on the server as a
 # service behind Caddy (the one already there, in Docker or not; installs Caddy if there is none),
 # and saves the connector address and the sign-in passphrase for MagiHost's "AI 接入" menu.
 # Safe to run again: it updates the program and keeps the passphrase and who is signed in.
+#
+#   --site        also publish the project's web page (site/) at the root of the domain
+#   --site-only   publish the page and leave the gateway as it is
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-SSH_HOST="${1:?usage: deploy-gateway.sh <ssh-host> <domain>}"
-DOMAIN="${2:?usage: deploy-gateway.sh <ssh-host> <domain>}"
+USAGE="usage: deploy-gateway.sh <ssh-host> <domain> [--site | --site-only]"
+SSH_HOST="${1:?$USAGE}"
+DOMAIN="${2:?$USAGE}"
+SITE=0; GATEWAY=1
+case "${3:-}" in "") ;; --site) SITE=1 ;; --site-only) SITE=1; GATEWAY=0 ;; *) echo "$USAGE"; exit 1 ;; esac
 PORT=7790
 R() { ssh -o BatchMode=yes -o ConnectTimeout=20 "$SSH_HOST" "$@"; }
 
@@ -25,6 +31,7 @@ case "$(R uname -sm)" in
 esac
 R 'sudo -n true' || { echo "The ssh user needs sudo without a password."; exit 1; }
 
+if [ "$GATEWAY" = 1 ]; then
 echo "==> Building magi-mcp for $TARGET"
 command -v zig >/dev/null || HOMEBREW_NO_AUTO_UPDATE=1 brew install zig
 command -v cargo-zigbuild >/dev/null || HOMEBREW_NO_AUTO_UPDATE=1 brew install cargo-zigbuild
@@ -40,9 +47,14 @@ LINK="$("$ROOT/mcp/target/release/magi-mcp" grant --name "云端网关" | grep -
 echo "==> Installing on $SSH_HOST"
 scp -q -o BatchMode=yes "$BIN" "$SSH_HOST:/tmp/magi-mcp.new"
 printf 'MAGI_LINK=%s\n' "$LINK" | R 'sudo mkdir -p /etc/magi-mcp /var/lib/magi-mcp && sudo tee /etc/magi-mcp/env >/dev/null && sudo chmod 600 /etc/magi-mcp/env'
-R "DOMAIN='$DOMAIN' PORT='$PORT' bash -s" <<'REMOTE'
+fi
+if [ "$SITE" = 1 ]; then
+  echo "==> Uploading the web page"
+  R 'rm -rf /tmp/magi-site && mkdir -p /tmp/magi-site'
+  COPYFILE_DISABLE=1 tar --no-xattrs -C "$ROOT/site" -cf - . | R 'tar -C /tmp/magi-site -xf -'
+fi
+R "DOMAIN='$DOMAIN' PORT='$PORT' GATEWAY='$GATEWAY' bash -s" <<'REMOTE'
 set -euo pipefail
-sudo install -m 755 /tmp/magi-mcp.new /usr/local/bin/magi-mcp && rm -f /tmp/magi-mcp.new
 
 # Where Caddy runs decides where the gateway listens: next to a Caddy in Docker it listens on that
 # Docker network's own address (reachable from the container, not from the internet).
@@ -55,6 +67,9 @@ else
   ADDR=127.0.0.1
   AFTER="network-online.target"
 fi
+
+if [ "$GATEWAY" = 1 ]; then
+sudo install -m 755 /tmp/magi-mcp.new /usr/local/bin/magi-mcp && rm -f /tmp/magi-mcp.new
 
 sudo tee /etc/systemd/system/magi-mcp.service >/dev/null <<UNIT
 [Unit]
@@ -85,24 +100,54 @@ sudo chown root:magi-mcp /etc/magi-mcp/env && sudo chmod 640 /etc/magi-mcp/env
 sudo systemctl daemon-reload
 sudo systemctl enable -q magi-mcp
 sudo systemctl restart magi-mcp
+fi
 
-BLOCK="# BEGIN magi-mcp-managed
+if [ -n "$CADDY_CT" ]; then
+  FILE="$(sudo docker inspect "$CADDY_CT" --format '{{range .Mounts}}{{if eq .Destination "/etc/caddy/Caddyfile"}}{{.Source}}{{end}}{{end}}')"
+  [ -n "$FILE" ] || { echo "Caddy runs in Docker but its Caddyfile is not a mounted file; point $DOMAIN at $ADDR:$PORT yourself."; exit 1; }
+  # The page has to be somewhere that container can read: under what it has mounted as /data.
+  DATA="$(sudo docker inspect "$CADDY_CT" --format '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Source}}{{end}}{{end}}')"
+  SITE_DIR="${DATA:+$DATA/sites/magicontrol}"; SITE_ROOT=/data/sites/magicontrol
+else
+  if ! command -v caddy >/dev/null; then
+    sudo apt-get update -qq && sudo apt-get install -y -qq caddy >/dev/null
+  fi
+  FILE=/etc/caddy/Caddyfile
+  SITE_DIR=/var/www/magicontrol; SITE_ROOT=$SITE_DIR
+fi
+if [ -d /tmp/magi-site ]; then
+  [ -n "$SITE_DIR" ] || { echo "This Caddy has no /data folder mounted, so there is nowhere to put the page."; exit 1; }
+  sudo mkdir -p "$SITE_DIR" && sudo cp -R /tmp/magi-site/. "$SITE_DIR/" && sudo chmod -R a+rX "$SITE_DIR" && rm -rf /tmp/magi-site
+fi
+
+# With a page published, the gateway keeps its own paths and everything else is the page.
+if [ -n "$SITE_DIR" ] && sudo test -f "$SITE_DIR/index.html"; then
+  BLOCK="# BEGIN magi-mcp-managed
+$DOMAIN {
+    @gateway path /mcp /authorize /token /register /.well-known/oauth-* /.well-known/openid-configuration
+    handle @gateway {
+        reverse_proxy $ADDR:$PORT {
+            flush_interval -1
+        }
+    }
+    handle {
+        root * $SITE_ROOT
+        encode zstd gzip
+        header Cache-Control \"no-cache\"
+        file_server
+    }
+}
+# END magi-mcp-managed"
+else
+  BLOCK="# BEGIN magi-mcp-managed
 $DOMAIN {
     reverse_proxy $ADDR:$PORT {
         flush_interval -1
     }
 }
 # END magi-mcp-managed"
-if [ -n "$CADDY_CT" ]; then
-  FILE="$(sudo docker inspect "$CADDY_CT" --format '{{range .Mounts}}{{if eq .Destination "/etc/caddy/Caddyfile"}}{{.Source}}{{end}}{{end}}')"
-  [ -n "$FILE" ] || { echo "Caddy runs in Docker but its Caddyfile is not a mounted file; add this yourself:"; echo "$BLOCK"; exit 1; }
-else
-  if ! command -v caddy >/dev/null; then
-    sudo apt-get update -qq && sudo apt-get install -y -qq caddy >/dev/null
-  fi
-  FILE=/etc/caddy/Caddyfile
 fi
-if ! sudo grep -q "^# BEGIN magi-mcp-managed" "$FILE" || ! sudo grep -q "^$DOMAIN {" "$FILE"; then
+if [ "$(sudo sed -n '/^# BEGIN magi-mcp-managed/,/^# END magi-mcp-managed/p' "$FILE")" != "$BLOCK" ]; then
   sudo cp -p "$FILE" "$FILE.before-magi-mcp"
   # Same file, new contents: a Caddyfile mounted into a container must keep its inode.
   { sudo sed '/^# BEGIN magi-mcp-managed/,/^# END magi-mcp-managed/d' "$FILE.before-magi-mcp"; printf '\n%s\n' "$BLOCK"; } | sudo tee "$FILE.new" >/dev/null
@@ -118,9 +163,11 @@ if ! sudo grep -q "^# BEGIN magi-mcp-managed" "$FILE" || ! sudo grep -q "^$DOMAI
   fi
 fi
 
+[ "$GATEWAY" = 1 ] || exit 0
 for i in $(seq 1 20); do sudo test -s /var/lib/magi-mcp/passphrase && break; sleep 1; done
 sudo systemctl is-active -q magi-mcp || { sudo journalctl -u magi-mcp -n 20 --no-pager; exit 1; }
 REMOTE
+[ "$GATEWAY" = 1 ] || { echo "The page is at https://$DOMAIN"; exit 0; }
 
 PASS="$(R 'sudo cat /var/lib/magi-mcp/passphrase')"
 CONF="$HOME/Library/Application Support/MagiControl/gateway.json"

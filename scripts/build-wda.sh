@@ -24,7 +24,8 @@ if [ -z "${PROFILE:-}" ]; then
     if [ "$appid" = "$TEAM_ID.*" ]; then PROFILE="$f"; fi
   done
 fi
-[ -n "${PROFILE:-}" ] || { echo "No wildcard profile '$TEAM_ID.*' found. Open any project in Xcode with your team once, or pass PROFILE=."; exit 1; }
+[ -n "${PROFILE:-}" ] || { echo "No wildcard provisioning profile '$TEAM_ID.*' found (controlling other iPhones needs one, which comes with a paid developer account)."
+  echo "  Open any iOS project in Xcode once with your team (automatic signing) so it is downloaded, or pass PROFILE=/path/to.mobileprovision."; exit 1; }
 echo "Using profile: $PROFILE"
 
 git -C "$ROOT" submodule update --init vendor/WebDriverAgent

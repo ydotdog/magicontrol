@@ -1,6 +1,8 @@
 # MagiControl
 
-用一台 iPhone 远程控制你的 Mac、其他 iPhone 和安卓手机。界面参考了 Kumomado。
+用一台 iPhone 远程控制你的 Mac、其他 iPhone 和安卓手机，也可以让 AI 替你操作。界面参考了 Kumomado。
+
+介绍和使用说明：<https://magicontrol.y.dog>
 
 ```
 iPhone（MagiControl App） ──WebSocket──▶ Mac（MagiHost 菜单栏程序）
@@ -17,7 +19,9 @@ iPhone（MagiControl App） ──WebSocket──▶ Mac（MagiHost 菜单栏程
 
 ## 准备
 
-- 一台装了 Xcode 26 的 Mac，并在 Xcode 里登录过开发者账号（本机要有 `Apple Development` 证书和一个通配描述文件 `iOS Team Provisioning Profile: *`）
+- 一台 Mac（macOS 14+，Apple 芯片或 Intel），装了 Xcode 并在 Xcode › 设置 › 账户 里登录过 Apple ID（本机要有 `Apple Development` 证书）。只装主机、不装 iPhone App 的话有命令行工具就够
+- Rust（`curl https://sh.rustup.rs -sSf | sh`），加密隧道和 magi-mcp 用它构建
+- 控制**其他 iPhone** 需要付费开发者账号（要用通配描述文件 `iOS Team Provisioning Profile: *` 给 WebDriverAgent 签名）；控制 Mac、安卓和 AI 接入不需要。用免费 Apple ID 装 App 时要换成自己的 Bundle ID：`APP_BUNDLE_ID=你的.id scripts/build-ios.sh …`
 - 被控的 iPhone：
   - 用数据线连 Mac 配对一次（信任这台电脑），之后用 Wi‑Fi 就行
   - 打开 **设置 › 隐私与安全性 › 开发者模式**
@@ -31,13 +35,16 @@ iPhone（MagiControl App） ──WebSocket──▶ Mac（MagiHost 菜单栏程
 ## 安装
 
 ```bash
-git clone --recursive git@github.com:ydotdog/magicontrol.git && cd magicontrol
+git clone --recursive https://github.com/ydotdog/magicontrol.git && cd magicontrol
+./scripts/install.sh "iPhone Air"     # 参数是控制端 iPhone 的设备名或 UDID；只装主机就不带参数
+```
 
-scripts/build-wda.sh        # 构建并签名 WebDriverAgent（一次即可）
+`install.sh` 先检查缺什么并告诉你怎么补（`CHECK_ONLY=1` 只检查），然后依次构建安装全部组件。也可以分开执行：
+
+```bash
+scripts/build-wda.sh        # 构建并签名 WebDriverAgent（控制其他 iPhone 用，一次即可）
 scripts/build-host.sh       # 构建 MagiHost.app 并装到 ~/Applications
-open ~/Applications/MagiHost.app
-
-scripts/build-ios.sh "iPhone Air"   # 构建 App 并装到控制端 iPhone（参数是设备名或 UDID）
+scripts/build-ios.sh "iPhone Air"   # 构建 App 并装到控制端 iPhone
 ```
 
 第一次运行 MagiHost，在 **系统设置 › 隐私与安全性** 里给它：
@@ -72,7 +79,7 @@ MagiHost 菜单栏 › **显示配对二维码**，用控制端 iPhone 的相机
 ./scripts/deploy-gateway.sh <ssh 主机名> <域名>      # 例如 ./scripts/deploy-gateway.sh my-vps magi.example.com
 ```
 
-它会编译 Linux 版 `magi-mcp`、在这台 Mac 上为网关发一张名为“云端网关”的通行证、在服务器上装成开机自启的服务，并挂到 Caddy 后面（服务器上已有 Caddy 就加一个站点，Docker 里的也可以；没有就装一个，证书由 Caddy 自动申请）。重复执行即升级，口令和已登录的应用都保留。
+它会编译 Linux 版 `magi-mcp`、在这台 Mac 上为网关发一张名为“云端网关”的通行证、在服务器上装成开机自启的服务，并挂到 Caddy 后面（服务器上已有 Caddy 就加一个站点，Docker 里的也可以；没有就装一个，证书由 Caddy 自动申请）。重复执行即升级，口令和已登录的应用都保留。加 `--site` 会把 `site/` 里的介绍网页一并发布到这个域名的根路径（`--site-only` 只更新网页）。
 
 装好后菜单 › **AI 接入** › **云端对话（Claude 网页版 / ChatGPT）** 里就有：
 
@@ -108,6 +115,7 @@ MagiHost 菜单栏 › **显示配对二维码**，用控制端 iPhone 的相机
 - `vendor/scrcpy/`：下载来的 scrcpy 服务端（不入库）
 - `link/`：远程隧道（Rust + iroh，`link/build.sh` 生成两端用的静态库）
 - `mcp/`：magi-mcp，AI 接入（Rust，MCP 服务器 + 网关）
-- `scripts/`：构建脚本
+- `site/`：介绍网页（静态页面）
+- `scripts/`：安装、构建和部署脚本
 
 日志：`~/Library/Logs/MagiControl/host.log`、`~/Library/Application Support/MagiControl/wda-<UDID>.log`

@@ -5,7 +5,7 @@ options:
     iOS: "17.0"
 settings:
   base:
-    DEVELOPMENT_TEAM: WC3PWB5R2J
+    # The team comes from your own signing certificate (scripts/build-ios.sh passes it in).
     SWIFT_VERSION: "5.0"
     MARKETING_VERSION: "0.1.0"
     CURRENT_PROJECT_VERSION: "1"
