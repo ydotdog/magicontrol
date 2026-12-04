@@ -11,7 +11,7 @@ final class IPhoneManager {
 
     func start() {
         let t = DispatchSource.makeTimerSource(queue: scanQueue)
-        t.schedule(deadline: .now(), repeating: 15)
+        t.schedule(deadline: .now(), repeating: 8)
         t.setEventHandler { [weak self] in self?.scan() }
         t.resume()
         timer = t
@@ -26,6 +26,9 @@ final class IPhoneManager {
     func shutdownAll() {
         hubQueue.sync { for t in targets.values { t.shutdown() } }
     }
+
+    /// Scan now (e.g. right after the user taps restart) instead of waiting for the timer.
+    func rescan() { scanQueue.async { self.scan() } }
 
     private func scan() {
         let records = Self.listDevices()

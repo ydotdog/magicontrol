@@ -87,7 +87,7 @@ final class IPhoneTarget: Target {
             }
         }
         if !r.reachable && wda == nil && runner == nil && enabled {
-            set("offline", "设备不在线")
+            set("offline", "Mac 连不上这台 iPhone：请点亮并解锁它。插着线的话，在 iPhone 上点“允许/信任”这台电脑")
         }
         if becameReachable && enabled && runner == nil { launch() }
         Hub.shared.targetChanged()
@@ -97,7 +97,7 @@ final class IPhoneTarget: Target {
 
     func launch() {
         guard enabled, !launching, runner == nil else { return }
-        guard record.reachable else { set("offline", "设备不在线"); return }
+        guard record.reachable else { set("offline", "Mac 连不上这台 iPhone：请点亮并解锁它。插着线的话，在 iPhone 上点“允许/信任”这台电脑"); return }
         guard let xctestrun = WDABuild.findXctestrun() else {
             set("error", "未找到 WDA 构建，请运行 scripts/build-wda.sh")
             return
@@ -123,6 +123,10 @@ final class IPhoneTarget: Target {
     }
 
     private func probeExisting() async -> URL? {
+        if let ip = WDABuild.lastKnownIP[record.udid] {
+            let url = hostURL(ip, 8100)
+            if await WDAClient(base: url).status() { return url }
+        }
         if let t = currentTunnelIP() {
             let url = hostURL(t, 8100)
             if await WDAClient(base: url).status() { return url }
@@ -227,19 +231,20 @@ final class IPhoneTarget: Target {
     }
 
     private func pickEndpoint(_ urlString: String) async {
+        // LAN address first: it survives the cable/Wi-Fi tunnel flapping that kept dropping control.
         var candidates: [URL] = []
-        if record.transport == "wired" {
-            hubQueue.sync { self.startProxy() }
-            candidates.append(URL(string: "http://127.0.0.1:\(portBase)")!)
-        }
         if let u = URL(string: urlString) {
             candidates.append(u)
             if let host = u.host { WDABuild.lastKnownIP[record.udid] = host }
         }
+        if record.transport == "wired" {
+            hubQueue.sync { self.startProxy() }
+            candidates.append(URL(string: "http://127.0.0.1:\(portBase)")!)
+        }
         var attempt = 0
         for _ in 0..<10 {
             var round = candidates
-            if let t = currentTunnelIP() { round.insert(hostURL(t, 8100), at: 0) }
+            if let t = currentTunnelIP() { round.append(hostURL(t, 8100)) }
             if attempt == 0 || attempt == 9 { Log.info("[\(record.name)] probing \(round.map(\.absoluteString))") }
             attempt += 1
             for c in round where await WDAClient(base: c).status() {
@@ -327,7 +332,7 @@ final class IPhoneTarget: Target {
         guard enabled, !stopped else { return }
         if status != "error" { set("starting", "WDA 已退出，\(Int(retryDelay)) 秒后重试") }
         let delay = retryDelay
-        retryDelay = min(retryDelay * 2, 120)
+        retryDelay = min(retryDelay * 2, 20)
         hubQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self, self.enabled, self.runner == nil else { return }
             self.launch()
@@ -519,22 +524,44 @@ final class IPhoneTarget: Target {
         }
     }
 
+    /// If the Mac has lost the phone, ask CoreDevice to reconnect (this is what Xcode does when
+    /// you open the Devices window) before giving up with "offline".
+    private func wakeThenLaunch() {
+        guard !record.reachable else { launch(); return }
+        set("starting", "正在重新连接这台 iPhone…")
+        let udid = record.udid
+        DispatchQueue.global(qos: .userInitiated).async {
+            _ = Proc.run("/usr/bin/xcrun", ["devicectl", "device", "info", "details", "--device", udid], timeout: 25)
+            let fresh = IPhoneManager.listDevices().first { $0.udid == udid }
+            hubQueue.async {
+                if let fresh { self.update(record: fresh) }
+                if self.record.reachable { self.launch() } else {
+                    self.set("offline", "Mac 连不上这台 iPhone：请点亮并解锁它。插着线的话，在 iPhone 上点“允许/信任”这台电脑")
+                }
+                IPhoneManager.shared.rescan()
+            }
+        }
+    }
+
     func control(_ action: String) {
         switch action {
         case "start":
+            Log.info("[\(record.name)] user start")
             enabled = true
             IPhoneManager.shared.setEnabled(record.udid, true)
-            retryDelay = 5
-            launch()
+            retryDelay = 3
+            wakeThenLaunch()
         case "stop":
             enabled = false
             IPhoneManager.shared.setEnabled(record.udid, false)
             shutdown()
             set("disabled", "已暂停（点开可启动）")
         case "restart":
+            Log.info("[\(record.name)] user restart (reachable=\(record.reachable))")
             shutdown()
             enabled = true
-            hubQueue.asyncAfter(deadline: .now() + 1) { self.launch() }
+            retryDelay = 3
+            hubQueue.asyncAfter(deadline: .now() + 1) { self.wakeThenLaunch() }
         default: break
         }
     }
