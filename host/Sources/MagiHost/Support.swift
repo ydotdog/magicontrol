@@ -44,6 +44,10 @@ struct HostConfig: Codable {
     var disabledDevices: [String]
     /// Path to a WebDriverAgentRunner .xctestrun file (optional override).
     var xctestrun: String?
+    /// Android phones seen so far (listed while away, and reconnected over Wi-Fi).
+    var androidDevices: [AndroidKnown]?
+    /// Set to false to keep MagiHost from switching on adb-over-Wi-Fi on Android phones.
+    var androidWifi: Bool?
 
     static let dir: URL = {
         let d = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/MagiControl")
@@ -73,6 +77,13 @@ struct HostConfig: Codable {
         let chars = Array("abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789")
         return String((0..<24).map { _ in chars.randomElement()! })
     }
+}
+
+struct AndroidKnown: Codable, Equatable {
+    var serial: String
+    var name: String
+    var model: String
+    var ip: String?
 }
 
 // MARK: - Process helpers

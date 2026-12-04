@@ -11,6 +11,8 @@ APP="$ROOT/build/MagiHost.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp .build/release/MagiHost "$APP/Contents/MacOS/MagiHost"
+# Android control: the scrcpy server that gets pushed to the phone (version must match AndroidTarget).
+cp "$("$ROOT/scripts/fetch-scrcpy.sh" | tail -1)" "$APP/Contents/Resources/scrcpy-server"
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

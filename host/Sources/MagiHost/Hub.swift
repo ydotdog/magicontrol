@@ -14,7 +14,7 @@ enum StreamQuality: String, Codable {
 
 struct TargetInfo: Codable, Equatable {
     var id: String
-    var kind: String            // "mac" | "iphone"
+    var kind: String            // "mac" | "iphone" | "android"
     var name: String
     var model: String
     var status: String          // idle | offline | starting | error | disabled
@@ -25,6 +25,12 @@ struct TargetInfo: Codable, Equatable {
     var productType: String? = nil   // e.g. "iPhone18,4" — lets a phone recognise itself in the list
     var lanIP: String? = nil         // last LAN address WDA reported for this device
     var hint: String? = nil          // works, but the person should fix something (shown in the app)
+    /// Foldable Android phones only: which screen is in use, "folded" (cover) or "unfolded" (inner).
+    var fold: String? = nil
+    /// The fold state is forced from the app instead of following the hinge.
+    var foldForced: Bool? = nil
+    /// An agent task is driving this device right now.
+    var agent: Bool? = nil
 }
 
 struct Frame {
@@ -106,7 +112,12 @@ final class Hub {
     }
 
     func targetInfos() -> [TargetInfo] {
-        order.compactMap { targets[$0]?.info }
+        let driven = Agents.busyTargets
+        return order.compactMap { id in
+            guard var info = targets[id]?.info else { return nil }
+            if driven.contains(id) || outside[id] != nil { info.agent = true }
+            return info
+        }
     }
 
     private var lastBroadcast: [TargetInfo] = []
@@ -147,6 +158,37 @@ final class Hub {
     }
 
     var sessionCount: Int { sessions.count }
+
+    /// A JSON message for every connected phone (hubQueue).
+    func broadcast(_ obj: [String: Any]) {
+        for s in sessions.values where s.wants(obj) { s.sendJSON(obj) }
+    }
+
+    // MARK: outside drivers
+
+    /// Devices an AI connected through a grant has operated in the last few seconds.
+    private var outside: [String: Date] = [:]
+    private static let outsideHold: TimeInterval = 12
+
+    /// A limited client just operated this device: show it as driven for a while. (hubQueue)
+    func driven(_ id: String, by g: ClientGrant) {
+        let fresh = outside[id].map { Date().timeIntervalSince($0) > Hub.outsideHold } ?? true
+        outside[id] = Date()
+        guard fresh else { return }
+        Log.info("[grant \(g.id)] \(g.name) is operating \(targets[id]?.info.name ?? id)")
+        broadcastTargets()
+        expire(id)
+    }
+
+    private func expire(_ id: String) {
+        hubQueue.asyncAfter(deadline: .now() + Hub.outsideHold / 2) {
+            guard let at = self.outside[id] else { return }
+            if Date().timeIntervalSince(at) > Hub.outsideHold {
+                self.outside[id] = nil
+                self.broadcastTargets()
+            } else { self.expire(id) }
+        }
+    }
 
     func recomputeDemand(for id: String) {
         guard let t = targets[id] else { return }

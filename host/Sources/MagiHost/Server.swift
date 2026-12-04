@@ -1,5 +1,6 @@
 import Foundation
 import Network
+import ImageIO
 import IOKit.pwr_mgt
 
 /// WebSocket server. One connection per phone; JSON text messages for control, binary messages for
@@ -50,6 +51,8 @@ final class ClientSession {
     private let conn: NWConnection
     private let token: String
     private var authed = false
+    /// Set when this is not a paired phone but an AI let in with limits (see `ClientGrant`).
+    private(set) var grant: ClientGrant?
     private(set) var subscriptions: [String: Subscription] = [:]
     /// The client decodes hardware video (it said so in its hello).
     private(set) var supportsVideo = false
@@ -106,6 +109,30 @@ final class ClientSession {
         }
     }
 
+    /// A grant was taken away: whoever uses it is disconnected. (hubQueue)
+    static func drop(grant id: String) {
+        for s in live.values where s.grant?.id == id { s.close() }
+    }
+
+    /// Does this client get to see a message that goes out to everyone?
+    func wants(_ obj: [String: Any]) -> Bool {
+        guard let g = grant else { return true }
+        guard obj["t"] as? String == "agent", let id = obj["id"] as? String else { return false }
+        return Agents.owner(of: id) == g.id
+    }
+
+    private func deny(_ obj: [String: Any], _ code: String, _ msg: String) {
+        var m: [String: Any] = ["t": "error", "code": code, "msg": msg]
+        if let r = obj["req"] { m["req"] = r }
+        sendJSON(m)
+    }
+
+    /// The current state of the grant (its limits may have been edited since the client connected).
+    private func limits() -> ClientGrant? {
+        guard let g = grant else { return nil }
+        return Grants.find(id: g.id)
+    }
+
     private func close() {
         guard !closed else { return }
         closed = true
@@ -136,12 +163,15 @@ final class ClientSession {
         guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let type = obj["t"] as? String else { return }
         if !authed {
-            guard type == "hello", let t = obj["token"] as? String, t == token else {
+            let given = (type == "hello" ? obj["token"] as? String : nil) ?? ""
+            if given != token { grant = Grants.find(token: given) }
+            guard type == "hello", given == token || grant != nil else {
                 sendJSON(["t": "error", "code": "auth", "msg": "配对码不正确，请重新扫码配对"])
                 hubQueue.asyncAfter(deadline: .now() + 0.5) { self.close() }
                 return
             }
             authed = true
+            if let g = grant { Log.info("[grant \(g.id)] \(g.name) connected from \(peer)") }
             let codecs = obj["video"] as? [String] ?? []
             supportsVideo = codecs.contains("h264")
             supportsHEVC = supportsVideo && codecs.contains("hevc")
@@ -151,9 +181,15 @@ final class ClientSession {
                 you = "\(h)".components(separatedBy: "%").first ?? ""
             }
             // "you" = the client's address as seen here; a phone uses it to spot itself in the list.
-            sendJSON(["t": "welcome", "host": Host.current().localizedName ?? "Mac", "version": 2, "you": you, "node": RemoteLink.id ?? ""])
+            var welcome: [String: Any] = ["t": "welcome", "host": Host.current().localizedName ?? "Mac", "version": 3, "you": you, "node": RemoteLink.id ?? ""]
+            if let g = grant { welcome["grant"] = ["id": g.id, "name": g.name, "level": g.level, "unlock": g.unlock] }
+            sendJSON(welcome)
             sendTargets(Hub.shared.targetInfos())
             return
+        }
+        if grant != nil {
+            guard let g = limits() else { close(); return }
+            guard gate(type, obj, g) else { return }
         }
         switch type {
         case "ack":
@@ -184,37 +220,100 @@ final class ClientSession {
             video[id]?.flowing = false
             Hub.shared.targets[id]?.requestKeyframe()
         case "input":
-            guard let id = obj["target"] as? String, let e = obj["e"] as? [String: Any],
-                  let t = Hub.shared.targets[id] else { return }
+            guard let id = obj["target"] as? String, var e = obj["e"] as? [String: Any],
+                  let t = Hub.shared.targets[id] else { deny(obj, "gone", "找不到这台设备"); return }
+            if e["k"] as? String == "unlockSaved" {
+                // The passcode the owner saved on this Mac; the client never sees it.
+                let udid = id.hasPrefix("ios-") ? String(id.dropFirst(4)) : id
+                guard let code = PasscodeStore.load(udid) ?? PasscodeStore.load(id) else {
+                    deny(obj, "nocode", "这台手机没有保存锁屏密码"); return
+                }
+                e = ["k": "unlockCode", "s": code, "remember": false]
+            }
             t.handleInput(e)
+            if let r = obj["req"] { sendJSON(["t": "ok", "req": r]) }
         case "control":
             guard let id = obj["target"] as? String, let action = obj["action"] as? String,
                   let t = Hub.shared.targets[id] else { return }
             t.control(action)
+        case "agent":
+            Agents.handle(obj, from: self)
         case "shot":
             guard let id = obj["target"] as? String, let t = Hub.shared.targets[id] else { return }
             let req = obj["req"] ?? 0
+            // "max": the client wants a JPEG no larger than this on its long edge (what an AI looks at).
+            let longEdge = (obj["max"] as? NSNumber)?.doubleValue
             t.screenshot { data, err in
-                hubQueue.async {
-                    var msg: [String: Any] = ["t": "shot", "target": id, "req": req]
-                    if let data { msg["data"] = data.base64EncodedString() } else { msg["error"] = err ?? "截屏失败" }
-                    self.sendJSON(msg)
-                }
+                var msg: [String: Any] = ["t": "shot", "target": id, "req": req]
+                if let data, let longEdge {
+                    if let src = CGImageSourceCreateWithData(data as CFData, nil),
+                       let img = CGImageSourceCreateImageAtIndex(src, 0, nil),
+                       let (jpeg, size) = try? AgentImage.encode(img, longEdge: min(max(longEdge, 320), 4096)) {
+                        msg["data"] = jpeg.base64EncodedString()
+                        msg["w"] = Int(size.width)
+                        msg["h"] = Int(size.height)
+                        msg["fmt"] = "jpeg"
+                    } else { msg["error"] = "截屏失败" }
+                } else if let data { msg["data"] = data.base64EncodedString() } else { msg["error"] = err ?? "截屏失败" }
+                hubQueue.async { self.sendJSON(msg) }
             }
         default:
             break
         }
     }
 
+    /// What a limited client may ask for. Says why not when it may not. (hubQueue)
+    private func gate(_ type: String, _ obj: [String: Any], _ g: ClientGrant) -> Bool {
+        let id = obj["target"] as? String ?? ""
+        switch type {
+        case "ping": return true
+        case "ack", "key", "sub", "shot":
+            if g.sees(id) { return true }
+            deny(obj, "denied", "这个接入看不到这台设备")
+            return false
+        case "input":
+            guard g.sees(id) else { deny(obj, "denied", "这个接入看不到这台设备"); return false }
+            guard g.canControl else { deny(obj, "denied", "这个接入只能查看，不能操作"); return false }
+            let k = (obj["e"] as? [String: Any])?["k"] as? String ?? ""
+            // Only the owner's phone sets or clears a saved passcode.
+            if k == "unlockCode" || k == "forgetCode" { deny(obj, "denied", "不允许"); return false }
+            if k == "unlockSaved", !g.unlock { deny(obj, "denied", "这个接入不允许解锁手机"); return false }
+            if Agents.busyTargets.contains(id) { deny(obj, "busy", "这台设备上有 Agent 任务在跑"); return false }
+            Hub.shared.driven(id, by: g)
+            return true
+        case "agent":
+            let task = obj["id"] as? String ?? ""
+            if let owner = Agents.owner(of: task), owner != g.id {
+                sendJSON(["t": "agent", "id": task, "ev": "gone"])
+                return false
+            }
+            if obj["op"] as? String == "start", !Agents.known(task) {
+                guard g.sees(id), g.canControl else {
+                    sendJSON(["t": "agent", "id": task, "ev": "done", "n": 1, "status": "failed", "text": "这个接入不能操作这台设备"])
+                    return false
+                }
+            } else if !Agents.known(task) {
+                sendJSON(["t": "agent", "id": task, "ev": "gone"])
+                return false
+            }
+            return true
+        default:
+            // Starting, stopping and restarting devices stays with the owner.
+            deny(obj, "denied", "不允许")
+            return false
+        }
+    }
+
     // MARK: sending
 
     func sendTargets(_ infos: [TargetInfo]) {
+        let infos = grant.map { g in infos.filter { g.sees($0.id) } } ?? infos
         guard authed, let td = try? JSONEncoder().encode(infos),
               let arr = try? JSONSerialization.jsonObject(with: td) else { return }
         sendJSON(["t": "targets", "targets": arr])
     }
 
-    private func sendJSON(_ obj: [String: Any]) {
+    func sendJSON(_ obj: [String: Any]) {
         guard !closed, let data = try? JSONSerialization.data(withJSONObject: obj) else { return }
         let meta = NWProtocolWebSocket.Metadata(opcode: .text)
         let ctx = NWConnection.ContentContext(identifier: "text", metadata: [meta])

@@ -66,7 +66,7 @@ struct ControlView: View {
                     Text(toast)
                         .font(.system(size: 13, weight: .medium))
                         .padding(.horizontal, 14).padding(.vertical, 8)
-                        .background(.ultraThinMaterial, in: Capsule())
+                        .glass(in: Capsule())
                         .foregroundStyle(.white)
                         .transition(.opacity)
                         .padding(.bottom, 6)
@@ -148,13 +148,13 @@ struct ControlView: View {
                 .foregroundStyle(.white.opacity(0.6))
             }
             .padding(.horizontal, 12).padding(.vertical, 6)
-            .background(.ultraThinMaterial, in: Capsule())
+            .glass(in: Capsule())
             if live, info.hint != nil {
                 Button { showHint = true } label: {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.system(size: 14)).foregroundStyle(.yellow)
                         .frame(width: 34, height: 34)
-                        .background(.ultraThinMaterial, in: Circle())
+                        .glass(in: Circle(), interactive: true)
                 }
             }
             Spacer()
@@ -167,7 +167,7 @@ struct ControlView: View {
                 }
                 Button("还原缩放", systemImage: "arrow.down.right.and.arrow.up.left") { controller.resetZoom() }
                 if !info.isMac {
-                    Button("重启 WDA", systemImage: "arrow.clockwise") { restart() }.disabled(!linkUp)
+                    Button(info.restartLabel, systemImage: "arrow.clockwise") { restart() }.disabled(!linkUp)
                     Button("暂停这台设备", systemImage: "pause.circle") { connection.control(info.id, "stop"); dismiss() }.disabled(!linkUp)
                 }
             } label: {
@@ -185,13 +185,14 @@ struct ControlView: View {
             Divider().frame(height: 22).overlay(Color.white.opacity(0.2)).padding(.horizontal, 4)
             if info.isMac {
                 macButtons
+            } else if info.isAndroid {
+                androidButtons
             } else {
                 phoneButtons
             }
         }
         .padding(.horizontal, 10).padding(.vertical, 6)
-        .background(.ultraThinMaterial, in: Capsule())
-        .overlay(Capsule().stroke(Color.white.opacity(0.08)))
+        .glass(in: Capsule())
         .foregroundStyle(.white)
     }
 
@@ -206,7 +207,7 @@ struct ControlView: View {
         retrying = true
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         connection.control(info.id, "restart")
-        if live { showToast("正在重启 WDA…") }
+        if live { showToast(info.isAndroid ? "正在重新连接…" : "正在重启 WDA…") }
         DispatchQueue.main.asyncAfter(deadline: .now() + 8) { retrying = false }
     }
 
@@ -276,6 +277,47 @@ struct ControlView: View {
         }
     }
 
+    /// Fold / unfold a foldable: the picture (and this view) takes the other screen's shape.
+    private func setFold(_ action: String) {
+        guard linkUp, info.status == "idle" else { showToast(linkUp ? "设备还没准备好" : "还没有连上 Mac"); return }
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        controller.resetZoom()
+        connection.control(info.id, action)
+        showToast(action == "fold" ? "切到外屏（折叠）" : action == "unfold" ? "切到内屏（展开）" : "跟随手机实际的开合")
+    }
+
+    @ViewBuilder private var androidButtons: some View {
+        BarButton(system: "arrowtriangle.backward", width: 36) { key("back") }
+        BarButton(system: "circle.circle", width: 36) { key("home") }
+        BarButton(system: "square.stack", width: 36) { key("appswitcher") }
+        if let fold = info.fold {
+            // Shows what a tap switches to.
+            BarButton(system: fold == "folded" ? "book" : "book.closed", width: 36) { setFold(fold == "folded" ? "unfold" : "fold") }
+        } else {
+            BarButton(system: "lock.open", width: 36) { showUnlock = true }
+        }
+        Menu {
+            if info.fold != nil {
+                Section("折叠屏") {
+                    Button("展开（内屏）", systemImage: "book") { setFold("unfold") }
+                    Button("折叠（外屏）", systemImage: "book.closed") { setFold("fold") }
+                    if info.foldForced == true {
+                        Button("跟随手机实际的开合", systemImage: "arrow.uturn.backward") { setFold("foldauto") }
+                    }
+                }
+            }
+            Button("解锁…", systemImage: "lock.open") { showUnlock = true }
+            Button("快捷设置", systemImage: "switch.2") { key("controlcenter") }
+            Button("通知", systemImage: "bell") { key("notifications") }
+            Button("音量 +", systemImage: "speaker.plus") { key("volup") }
+            Button("音量 −", systemImage: "speaker.minus") { key("voldown") }
+            Button("锁屏", systemImage: "lock") { key("lock") }
+            Button("点亮屏幕", systemImage: "sun.max") { key("unlock") }
+        } label: {
+            Image(systemName: "ellipsis.circle").font(.system(size: 17, weight: .medium)).frame(width: 36, height: 36)
+        }
+    }
+
     // MARK: overlay
 
     @ViewBuilder private var statusOverlay: some View {
@@ -295,7 +337,7 @@ struct ControlView: View {
                 ProgressView().tint(.white)
                 Text(pictureLate ? "画面还没有传过来" : "正在接收画面…").font(.subheadline)
                 if pictureLate && !info.isMac {
-                    Button("重启 WDA") { restart() }.buttonStyle(.bordered)
+                    Button(info.restartLabel) { restart() }.buttonStyle(.bordered)
                 }
             case "starting":
                 ProgressView().tint(.white)
@@ -322,7 +364,7 @@ struct ControlView: View {
         .foregroundStyle(.white)
         .padding(24)
         .frame(maxWidth: 300)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .glass(in: RoundedRectangle(cornerRadius: 20, style: .continuous))
     }
 }
 
@@ -340,10 +382,11 @@ enum PhotoSaver {
 
 struct BarButton: View {
     let system: String
+    var width: CGFloat = 40
     let action: () -> Void
     var body: some View {
         Button(action: action) {
-            Image(systemName: system).font(.system(size: 17, weight: .medium)).frame(width: 40, height: 36)
+            Image(systemName: system).font(.system(size: 17, weight: .medium)).frame(width: width, height: 36)
         }
     }
 }
@@ -354,8 +397,7 @@ struct CircleButtonLabel: View {
         Image(systemName: system)
             .font(.system(size: 16, weight: .semibold))
             .frame(width: 40, height: 40)
-            .background(.ultraThinMaterial, in: Circle())
-            .overlay(Circle().stroke(Color.white.opacity(0.08)))
+            .glass(in: Circle(), interactive: true)
     }
 }
 

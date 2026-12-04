@@ -1,9 +1,21 @@
 import SwiftUI
 
 enum HomeTab: String, CaseIterable {
-    case computers, phones
-    var title: String { self == .computers ? "电脑" : "手机" }
-    var icon: String { self == .computers ? "laptopcomputer" : "iphone" }
+    case computers, phones, agent
+    var title: String {
+        switch self {
+        case .computers: "电脑"
+        case .phones: "手机"
+        case .agent: "Agent"
+        }
+    }
+    var icon: String {
+        switch self {
+        case .computers: "laptopcomputer"
+        case .phones: "iphone"
+        case .agent: "sparkles"
+        }
+    }
 }
 
 struct HomeView: View {
@@ -12,53 +24,75 @@ struct HomeView: View {
     @State private var open: RemoteTarget?
     @State private var showHosts = false
     @State private var selfTapped = false
+    @StateObject private var agent = AgentCenter()
     @Environment(\.scenePhase) private var scenePhase
 
     private var tab: HomeTab { HomeTab(rawValue: tabRaw) ?? .computers }
 
-    private var visible: [RemoteTarget] {
+    private func visible(_ tab: HomeTab) -> [RemoteTarget] {
         let list = store.allTargets.filter { tab == .computers ? $0.info.isMac : !$0.info.isMac }
         // This phone goes last.
         return list.filter { !isSelf($0) } + list.filter { isSelf($0) }
     }
 
-    /// Is this card the phone you're holding? Matched by LAN address (exact), else by model when
-    /// only one phone of this model is listed.
-    private func isSelf(_ t: RemoteTarget) -> Bool {
-        guard !t.info.isMac else { return false }
-        if let ip = t.info.lanIP, let mine = store.connection(for: t)?.peerIP {
-            if ip == mine { return true }
-        }
-        guard let pt = t.info.productType, pt == DeviceIdentity.productType else { return false }
-        return store.allTargets.filter { $0.info.productType == pt }.count == 1
-    }
+    private func isSelf(_ t: RemoteTarget) -> Bool { store.isSelf(t) }
+
+    private let backdrop = Color(red: 0.04, green: 0.04, blue: 0.05)
 
     var body: some View {
-        ZStack(alignment: .bottom) {
-            Color(red: 0.04, green: 0.04, blue: 0.05).ignoresSafeArea()
-            ScrollView {
-                VStack(spacing: 18) {
-                    header
-                    if store.hosts.isEmpty {
-                        EmptyHostsView { showHosts = true }
-                    } else {
-                        connectionWarnings
-                        grid
-                    }
-                }
-                .padding(.horizontal, 14)
-                .padding(.bottom, 110)
-            }
-            .refreshable { store.reconnectAll() }
-            tabBar
+        // The system's own tab bar: Liquid Glass on iOS 26, and taps are handled by the system.
+        TabView(selection: $tabRaw) {
+            devices(.computers)
+                .tabItem { Label(HomeTab.computers.title, systemImage: HomeTab.computers.icon) }
+                .tag(HomeTab.computers.rawValue)
+            devices(.phones)
+                .tabItem { Label(HomeTab.phones.title, systemImage: HomeTab.phones.icon) }
+                .tag(HomeTab.phones.rawValue)
+            AgentView(center: agent, session: agent.current) { open = $0 }
+                .background(backdrop.ignoresSafeArea())
+                .tabItem { Label(HomeTab.agent.title, systemImage: HomeTab.agent.icon) }
+                .tag(HomeTab.agent.rawValue)
         }
+        .tint(Color(red: 0.75, green: 0.62, blue: 1))
         .preferredColorScheme(.dark)
-        .fullScreenCover(item: $open) { t in
+        .fullScreenCover(item: $open, onDismiss: { agent.handBack() }) { t in
             if let c = store.connection(for: t) {
                 ControlView(remote: t, connection: c)
             }
         }
         .sheet(isPresented: $showHosts) { HostsView().environmentObject(store) }
+        // Agent popups live here so they come up whichever tab is showing.
+        .alert(agent.asking?.request?.title ?? "", isPresented: Binding(
+            get: { agent.asking != nil },
+            set: { _ in }
+        ), presenting: agent.asking) { s in
+            switch s.request?.kind {
+            case .confirm:
+                Button("允许") { s.answer(allow: true) }
+                if let t = s.request?.target {
+                    Button("我来操作") { s.takenOver(); open = t }
+                }
+                Button("拒绝", role: .cancel) { s.answer(allow: false) }
+            default:
+                if let t = s.request?.target {
+                    Button("去操作") { s.takenOver(); open = t }
+                }
+                Button("停止任务", role: .destructive) { s.stop() }
+            }
+        } message: { s in
+            Text([s.runningOn.map { "「\($0)」" }, s.request?.detail].compactMap { $0 }.joined(separator: "\n"))
+        }
+        .alert(agent.ended?.outcome?.title ?? "", isPresented: Binding(
+            get: { agent.ended != nil && agent.asking == nil },
+            set: { _ in }
+        ), presenting: agent.ended) { s in
+            Button("好") { s.outcome = nil }
+            if tab != .agent || s !== agent.current {
+                Button("看过程") { s.outcome = nil; agent.show(s); tabRaw = HomeTab.agent.rawValue }
+            }
+        } message: { s in
+            Text(s.outcome?.detail ?? "")
+        }
         .alert("这是你正在用的这台手机", isPresented: $selfTapped) {
             Button("好") {}
         } message: {
@@ -73,7 +107,7 @@ struct HomeView: View {
             if let b = store.banner {
                 Text(b).font(.subheadline.weight(.medium))
                     .padding(.horizontal, 16).padding(.vertical, 10)
-                    .background(.ultraThinMaterial, in: Capsule())
+                    .glass(in: Capsule())
                     .padding(.top, 8)
                     .task { try? await Task.sleep(nanoseconds: 2_500_000_000); store.banner = nil }
             }
@@ -143,7 +177,26 @@ struct HomeView: View {
 
     // MARK: grid
 
-    private var grid: some View {
+    private func devices(_ tab: HomeTab) -> some View {
+        ScrollView {
+            VStack(spacing: 18) {
+                header
+                if store.hosts.isEmpty {
+                    EmptyHostsView { showHosts = true }
+                } else {
+                    connectionWarnings
+                    grid(tab)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.bottom, 16)
+        }
+        .refreshable { store.reconnectAll() }
+        .background(backdrop.ignoresSafeArea())
+    }
+
+    private func grid(_ tab: HomeTab) -> some View {
+        let visible = visible(tab)
         let columns = tab == .computers
             ? [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)]
             : [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)]
@@ -151,10 +204,10 @@ struct HomeView: View {
             if visible.isEmpty {
                 VStack(spacing: 10) {
                     Image(systemName: tab.icon).font(.system(size: 34)).foregroundStyle(.secondary)
-                    Text(tab == .computers ? "还没有在线的电脑" : "还没有发现 iPhone")
+                    Text(tab == .computers ? "还没有在线的电脑" : "还没有发现手机")
                         .font(.subheadline).foregroundStyle(.secondary)
                     if tab == .phones {
-                        Text("把 iPhone 和 Mac 配对（Xcode 里连过一次即可），并打开开发者模式。")
+                        Text("iPhone：和 Mac 配对（Xcode 里连过一次即可），并打开开发者模式。\n安卓：打开 USB 调试，用数据线接到 Mac，在手机上点“允许”。")
                             .font(.footnote).foregroundStyle(.tertiary).multilineTextAlignment(.center)
                     }
                 }
@@ -176,9 +229,14 @@ struct HomeView: View {
                                 if t.info.status == "disabled" {
                                     Button("启动", systemImage: "play") { store.connection(for: t)?.control(t.info.id, "start") }
                                 } else {
-                                    Button("重启 WDA", systemImage: "arrow.clockwise") {
+                                    Button(t.info.restartLabel, systemImage: "arrow.clockwise") {
                                         store.connection(for: t)?.control(t.info.id, "restart")
-                                        store.banner = "正在重启 \(t.info.name) 的 WDA…"
+                                        store.banner = t.info.isAndroid ? "正在重新连接 \(t.info.name)…" : "正在重启 \(t.info.name) 的 WDA…"
+                                    }
+                                    if let fold = t.info.fold, t.info.status == "idle" {
+                                        Button(fold == "folded" ? "展开（内屏）" : "折叠（外屏）", systemImage: fold == "folded" ? "book" : "book.closed") {
+                                            store.connection(for: t)?.control(t.info.id, fold == "folded" ? "unfold" : "fold")
+                                        }
                                     }
                                     Button("暂停", systemImage: "pause") { store.connection(for: t)?.control(t.info.id, "stop") }
                                 }
@@ -188,34 +246,6 @@ struct HomeView: View {
                 }
             }
         }
-    }
-
-    // MARK: tab bar
-
-    private var tabBar: some View {
-        HStack(spacing: 4) {
-            ForEach(HomeTab.allCases, id: \.rawValue) { t in
-                Button {
-                    withAnimation(.spring(duration: 0.3)) { tabRaw = t.rawValue }
-                } label: {
-                    VStack(spacing: 3) {
-                        Image(systemName: t.icon).font(.system(size: 18, weight: .semibold))
-                        Text(t.title).font(.system(size: 11, weight: .semibold))
-                    }
-                    .frame(width: 76, height: 50)
-                    .foregroundStyle(tab == t ? Color(red: 0.75, green: 0.62, blue: 1) : .white.opacity(0.75))
-                    .background {
-                        if tab == t { Capsule().fill(Color(red: 0.45, green: 0.32, blue: 0.95).opacity(0.28)) }
-                    }
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(6)
-        .background(.ultraThinMaterial, in: Capsule())
-        .overlay(Capsule().stroke(Color.white.opacity(0.1)))
-        .shadow(color: .black.opacity(0.5), radius: 20, y: 8)
-        .padding(.bottom, 6)
     }
 }
 
@@ -231,6 +261,9 @@ struct StatusPill: View {
             case "nolink":
                 Image(systemName: "wifi.slash").font(.system(size: 10))
                 Text("未连接")
+            case "idle" where info.agent == true:
+                Image(systemName: "sparkles").font(.system(size: 10)).foregroundStyle(.purple)
+                Text("Agent 操作中")
             case "idle":
                 Circle().fill(Color.green).frame(width: 7, height: 7)
                 Text("空闲")
@@ -293,7 +326,7 @@ struct MacCard: View {
                 .background(Color(white: 0.15))
                 Thumb(image: image, aspect: target.info.aspect, dim: !ok)
                     .overlay {
-                        if !ok || image == nil { StatusPill(info: target.info, linkUp: linkUp) }
+                        if !ok || image == nil || target.info.agent == true { StatusPill(info: target.info, linkUp: linkUp) }
                     }
             }
             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -333,7 +366,7 @@ struct PhoneCard: View {
                 }
                 .opacity(isSelf ? 0.55 : 1)
             Text(target.info.name).font(.system(size: 12, weight: .semibold)).lineLimit(1)
-            Text(isSelf ? "本机 · 不能控制自己" : "真机 · \(target.hostName)").font(.system(size: 10)).foregroundStyle(.white.opacity(0.5)).lineLimit(1)
+            Text(isSelf ? "本机 · 不能控制自己" : "\(target.info.isAndroid ? "安卓" : "真机") · \(target.hostName)").font(.system(size: 10)).foregroundStyle(.white.opacity(0.5)).lineLimit(1)
         }
     }
 }

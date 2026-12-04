@@ -112,7 +112,9 @@ struct UnlockSheet: View {
                         Toggle("记住密码，以后自动解锁", isOn: $remember)
                         Button("解锁", action: unlock).disabled(code.isEmpty)
                     } footer: {
-                        Text("iOS 出于安全会在截屏/录屏里隐藏锁屏密码键盘，所以远端画面上看不到键盘。在这里输入后，会自动唤醒、上滑并输入密码。")
+                        Text(target.isAndroid
+                             ? "在这里输入后，会自动点亮屏幕、调出密码界面并输入。也可以直接在画面上点数字解锁。"
+                             : "iOS 出于安全会在截屏/录屏里隐藏锁屏密码键盘，所以远端画面上看不到键盘。在这里输入后，会自动唤醒、上滑并输入密码。")
                     }
                 }
                 if let error {

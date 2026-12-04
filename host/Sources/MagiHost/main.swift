@@ -27,6 +27,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Hub.shared.add(MacTarget())
         WDABuild.killOrphans()
         IPhoneManager.shared.start()
+        AndroidManager.shared.start()
         Hub.shared.onChange = { [weak self] in self?.refreshIcon() }
 
         if CommandLine.arguments.contains("--pair") || !UserDefaults.standard.bool(forKey: "pairedOnce") {
@@ -37,6 +38,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         IPhoneManager.shared.shutdownAll()
+        AndroidManager.shared.shutdownAll()
     }
 
     private func refreshIcon() {
@@ -66,6 +68,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !CGPreflightScreenCaptureAccess() || !AXIsProcessTrusted() {
             menu.addItem(withTitle: "授予屏幕录制 / 辅助功能权限…", action: #selector(grant), keyEquivalent: "").target = self
         }
+        menu.addItem(withTitle: AgentKey.isSet ? "Agent：更换 Claude API Key…" : "⚠️ 设置 Agent 的 API Key…",
+                     action: #selector(setAgentKey), keyEquivalent: "").target = self
+        let ai = NSMenuItem(title: "AI 接入", action: nil, keyEquivalent: "")
+        let sub = NSMenu()
+        for g in Grants.all {
+            let what = g.level == "view" ? "只能查看" : g.unlock ? "可操作，可解锁手机" : "可操作"
+            let item = NSMenuItem(title: "\(g.name) — \(what)", action: nil, keyEquivalent: "")
+            let more = NSMenu()
+            let copy = NSMenuItem(title: "复制连接串", action: #selector(copyGrant(_:)), keyEquivalent: "")
+            copy.target = self; copy.representedObject = g.id
+            let drop = NSMenuItem(title: "撤销这个接入", action: #selector(revokeGrant(_:)), keyEquivalent: "")
+            drop.target = self; drop.representedObject = g.id
+            more.addItem(copy); more.addItem(drop)
+            item.submenu = more
+            sub.addItem(item)
+        }
+        if !sub.items.isEmpty { sub.addItem(.separator()) }
+        sub.addItem(withTitle: "新建接入…", action: #selector(newGrant), keyEquivalent: "").target = self
+        ai.submenu = sub
+        menu.addItem(ai)
         menu.addItem(withTitle: "打开日志", action: #selector(openLog), keyEquivalent: "").target = self
         menu.addItem(.separator())
         menu.addItem(withTitle: "退出 MagiHost", action: #selector(quit), keyEquivalent: "q").target = self
@@ -78,6 +100,101 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else if !AXIsProcessTrusted() {
             NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
         }
+    }
+
+    /// A menu bar app has no Edit menu, and without one ⌘V / ⌘C / ⌘A do nothing in text fields.
+    private func installEditMenu() {
+        guard NSApp.mainMenu == nil else { return }
+        let edit = NSMenu(title: "编辑")
+        edit.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.addItem(withTitle: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        let item = NSMenuItem()
+        item.submenu = edit
+        let main = NSMenu()
+        main.addItem(NSMenuItem())
+        main.addItem(item)
+        NSApp.mainMenu = main
+    }
+
+    @objc private func setAgentKey() {
+        installEditMenu()
+        let alert = NSAlert()
+        alert.messageText = "Agent 的 Claude API Key"
+        alert.informativeText = "手机上交给 Agent 的任务由这台 Mac 调用 Claude 来执行。Key 只存在这台 Mac 的钥匙串里。留空并保存会删除已存的 Key。"
+        let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
+        field.placeholderString = "sk-ant-…"
+        alert.accessoryView = field
+        alert.addButton(withTitle: "保存")
+        alert.addButton(withTitle: "取消")
+        // Whatever is on the clipboard that looks like a key is filled in already.
+        if let clip = NSPasteboard.general.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           clip.hasPrefix("sk-ant-"), !clip.contains(" ") {
+            field.stringValue = clip
+            alert.informativeText += "\n\n已从剪贴板填入你刚复制的 Key，点保存即可。"
+        }
+        alert.window.initialFirstResponder = field
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        AgentKey.save(field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    // MARK: AI access
+
+    /// Lets an AI in through magi-mcp: its own token and limits, revocable here at any time.
+    @objc private func newGrant() {
+        installEditMenu()
+        let alert = NSAlert()
+        alert.messageText = "新建 AI 接入"
+        alert.informativeText = "给一个 AI（Claude、ChatGPT、Codex…）单独的通行证。它通过 magi-mcp 连进来，只能做这里允许的事，随时可以在菜单里撤销。"
+        let name = NSTextField(frame: NSRect(x: 0, y: 62, width: 320, height: 24))
+        name.placeholderString = "名字，例如：我的 Claude"
+        let level = NSPopUpButton(frame: NSRect(x: 0, y: 30, width: 320, height: 26))
+        level.addItems(withTitles: ["可以操作设备", "只能查看（设备列表和截图）"])
+        let unlock = NSButton(checkboxWithTitle: "允许用保存在这台 Mac 上的密码解锁手机", target: nil, action: nil)
+        unlock.frame = NSRect(x: 0, y: 2, width: 320, height: 22)
+        let box = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 88))
+        [name, level, unlock].forEach { box.addSubview($0) }
+        alert.accessoryView = box
+        alert.addButton(withTitle: "创建并复制连接串")
+        alert.addButton(withTitle: "取消")
+        alert.window.initialFirstResponder = name
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let n = name.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let g = Grants.create(name: n.isEmpty ? "AI" : n, level: level.indexOfSelectedItem == 1 ? "view" : "control",
+                              unlock: unlock.state == .on)
+        copy(grant: g)
+    }
+
+    private func copy(grant g: ClientGrant) {
+        let link = Grants.link(g, port: config.port)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(link, forType: .string)
+        let a = NSAlert()
+        a.messageText = "连接串已复制"
+        a.informativeText = "把它交给 magi-mcp（例如 magi-mcp --link '连接串'）。它等同于一把钥匙，不要发到公开的地方。"
+            + (link.contains("n=") ? "" : "\n\n远程访问还没就绪，这个连接串目前只能在这台 Mac 上用；稍后再复制一次就能在别处用。")
+        NSApp.activate(ignoringOtherApps: true)
+        a.runModal()
+    }
+
+    @objc private func copyGrant(_ item: NSMenuItem) {
+        guard let id = item.representedObject as? String, let g = Grants.find(id: id) else { return }
+        copy(grant: g)
+    }
+
+    @objc private func revokeGrant(_ item: NSMenuItem) {
+        guard let id = item.representedObject as? String, let g = Grants.find(id: id) else { return }
+        let a = NSAlert()
+        a.messageText = "撤销「\(g.name)」？"
+        a.informativeText = "它会立刻断开，正在跑的任务会停止，之后再也连不上。"
+        a.addButton(withTitle: "撤销")
+        a.addButton(withTitle: "取消")
+        NSApp.activate(ignoringOtherApps: true)
+        guard a.runModal() == .alertFirstButtonReturn else { return }
+        Grants.revoke(id)
     }
 
     @objc private func openLog() { NSWorkspace.shared.open(Log.url) }

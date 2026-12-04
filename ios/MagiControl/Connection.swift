@@ -41,8 +41,17 @@ struct TargetInfo: Codable, Identifiable, Equatable {
     var lanIP: String?
     /// Control works, but something on the device should be fixed (the host explains what).
     var hint: String?
+    /// Foldable Android phones: "folded" (cover screen) or "unfolded" (inner screen).
+    var fold: String?
+    /// The fold state was chosen here rather than by the hinge.
+    var foldForced: Bool?
+    /// An agent task is driving this device right now.
+    var agent: Bool?
 
     var isMac: Bool { kind == "mac" }
+    var isAndroid: Bool { kind == "android" }
+    /// What "restart" means to the person: WDA on iPhones, the adb link on Android.
+    var restartLabel: String { isAndroid ? "重新连接" : "重启 WDA" }
     var aspect: CGFloat { width > 0 && height > 0 ? CGFloat(width / height) : (isMac ? 1.6 : 0.46) }
 }
 
@@ -357,6 +366,7 @@ final class HostConnection: ObservableObject {
             onHostUpdated?(host)
         }
         state = .connected
+        NotificationCenter.default.post(name: .hostConnected, object: self)
         retryDelay = 0.5
         viaTunnel = p.remote
         updateRoute()
@@ -459,6 +469,8 @@ final class HostConnection: ObservableObject {
                 if let b64 = obj["data"] as? String, let data = Data(base64Encoded: b64) { cb(data, nil) }
                 else { cb(nil, obj["error"] as? String ?? "截屏失败") }
             }
+        case "agent":
+            NotificationCenter.default.post(name: .agentEvent, object: self, userInfo: obj)
         case "error":
             state = .failed(obj["msg"] as? String ?? "错误")
         default: break
@@ -522,6 +534,16 @@ final class HostConnection: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 25) { [weak self] in
             if let cb = self?.shotCallbacks.removeValue(forKey: req) { cb(nil, "截屏超时") }
         }
+    }
+
+    /// A message for the host's agent runner. False when there is no connection to carry it.
+    @discardableResult
+    func agent(_ body: [String: Any]) -> Bool {
+        guard state == .connected else { return false }
+        var m = body
+        m["t"] = "agent"
+        send(m)
+        return true
     }
 
     func control(_ id: String, _ action: String) {
@@ -633,4 +655,11 @@ final class AppStore: ObservableObject {
     }
 
     func connection(for t: RemoteTarget) -> HostConnection? { connections[t.hostId] }
+}
+
+extension Notification.Name {
+    /// An "agent" message arrived from a host (object: the HostConnection, userInfo: the message).
+    static let agentEvent = Notification.Name("magi.agentEvent")
+    /// A host connection just came up (object: the HostConnection).
+    static let hostConnected = Notification.Name("magi.hostConnected")
 }

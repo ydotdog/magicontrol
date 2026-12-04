@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import UIKit.UIGestureRecognizerSubclass
 
 /// Bridges SwiftUI toolbar buttons to the UIKit remote view.
 @MainActor
@@ -237,6 +238,37 @@ final class RemoteScreenUIView: UIView, UIScrollViewDelegate, UIGestureRecognize
         twoTap.require(toFail: resetTap)
         for g in [tap, twoTap, long, pan, scrollPan, resetTap] { content.addGestureRecognizer(g) }
         tap.require(toFail: long)
+        if target.isAndroid {
+            // Android takes the finger as it moves, so taps, holds, drags and flicks are all the
+            // phone's own gestures — nothing to recognise here.
+            for g in [tap, long, pan] { g.isEnabled = false }
+            let touch = TouchForwarder()
+            touch.onTouch = { [weak self] phase, p in self?.forwardTouch(phase, p) }
+            content.addGestureRecognizer(touch)
+        }
+    }
+
+    private var touchDownAt: (CGPoint, Date)?
+
+    private func forwardTouch(_ phase: String, _ p: CGPoint) {
+        let n = norm(p)
+        switch phase {
+        case "down":
+            touchDownAt = (p, Date())
+        case "move":
+            // Fingers report faster than the phone can use; ~120 a second is plenty.
+            guard Date().timeIntervalSince(lastMoveSent) > 1.0 / 125 else { return }
+            lastMoveSent = Date()
+        case "up":
+            if let (start, at) = touchDownAt, hypot(p.x - start.x, p.y - start.y) < 10, Date().timeIntervalSince(at) < 0.4 {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.5)
+                ripple(at: p)
+            }
+            touchDownAt = nil
+        default:
+            touchDownAt = nil
+        }
+        send(["k": "touch", "a": phase, "x": n.x, "y": n.y])
     }
 
     func gestureRecognizer(_ g: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
@@ -503,6 +535,59 @@ final class RemoteScreenUIView: UIView, UIScrollViewDelegate, UIGestureRecognize
         }
         send(["k": "key", "key": key, "mods": mods])
     }
+}
+
+/// Hands one finger's raw touches on (down / move / up / cancel, in the view's coordinates). A
+/// second finger means the person is zooming the local view: the remote touch is cancelled.
+final class TouchForwarder: UIGestureRecognizer {
+    var onTouch: ((String, CGPoint) -> Void)?
+    private var finger: UITouch?
+
+    override init(target: Any?, action: Selector?) {
+        super.init(target: target, action: action)
+        cancelsTouchesInView = false
+        delaysTouchesBegan = false
+        delaysTouchesEnded = false
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        let all = event.touches(for: self)?.count ?? touches.count
+        if finger == nil, all == 1, let t = touches.first {
+            finger = t
+            onTouch?("down", t.location(in: view))
+        } else if let f = finger {
+            onTouch?("cancel", f.location(in: view))
+            finger = nil
+            state = .failed
+        }
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+        guard let f = finger, touches.contains(f) else { return }
+        onTouch?("move", f.location(in: view))
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        guard let f = finger, touches.contains(f) else { return }
+        onTouch?("up", f.location(in: view))
+        finger = nil
+        state = .failed
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+        guard let f = finger, touches.contains(f) else { return }
+        onTouch?("cancel", f.location(in: view))
+        finger = nil
+        state = .failed
+    }
+
+    override func reset() {
+        if let f = finger { onTouch?("cancel", f.location(in: view)) }
+        finger = nil
+    }
+
+    override func canPrevent(_ other: UIGestureRecognizer) -> Bool { false }
+    override func canBePrevented(by other: UIGestureRecognizer) -> Bool { false }
 }
 
 /// Invisible text field that captures typing (IME-aware) and forwards it.

@@ -5,3 +5,4 @@ DerivedData/
 *.xcuserstate
 xcuserdata/
 ios/MagiControl.xcodeproj/
+vendor/scrcpy/
