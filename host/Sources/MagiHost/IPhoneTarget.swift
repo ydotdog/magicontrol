@@ -438,8 +438,8 @@ final class IPhoneTarget: Target {
                     // otherwise control is lost the moment the cable is pulled.
                     if url.host != ip { lanBlocked = !(await WDAClient(base: hostURL(ip, 8100)).status(timeout: 2)) }
                 }
-                let newHint = lanBlocked ? "这台 iPhone 拦住了 Wi-Fi 直连，拔线或锁屏久了可能连不上。请在它的 设置 › 隐私与安全性 › 本地网络 里打开 WebDriverAgentRunner" : nil
-                if lanBlocked { Log.info("[\(self.record.name)] WDA answers on \(url.host ?? "?") but not on its Wi-Fi address (Local Network permission?)") }
+                let newHint = lanBlocked ? "这台 iPhone 拦住了 Wi-Fi 直连，拔线或锁屏久了可能连不上。请在它的 设置 › App › WebDriverAgentRunner-Runner › 无线数据 里选“无线局域网与蜂窝网络”" : nil
+                if lanBlocked { Log.info("[\(self.record.name)] WDA answers on \(url.host ?? "?") but not on its Wi-Fi address (Wireless Data permission off?)") }
                 hubQueue.async {
                     guard self.wda === client else { return }   // stopped or replaced meanwhile
                     self.size = s
