@@ -43,7 +43,12 @@ final class RemoteScreenUIView: UIView, UIScrollViewDelegate, UIGestureRecognize
     var trackpadMode = false
 
     private let scroll = UIScrollView()
+    /// The remote screen: what gets zoomed and what the fingers act on. Holds the video and, above
+    /// it, the still picture shown until video arrives (or instead of it, for hosts without video).
+    private let content = UIView()
     private let imageView = UIImageView()
+    private let video = VideoStream()
+    private var videoActive = false
     private let keyField = KeyCaptureField()
     private var imageSize: CGSize = .zero
     private var frameCount = 0
@@ -84,13 +89,17 @@ final class RemoteScreenUIView: UIView, UIScrollViewDelegate, UIGestureRecognize
         scroll.bouncesZoom = true
         addSubview(scroll)
 
+        content.layer.cornerRadius = target.isMac ? 6 : 18
+        content.layer.cornerCurve = .continuous
+        content.clipsToBounds = true
+        scroll.addSubview(content)
+        for v in [video.view, imageView] as [UIView] {
+            v.frame = content.bounds
+            v.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            content.addSubview(v)
+        }
         imageView.contentMode = .scaleToFill
-        imageView.isUserInteractionEnabled = true
         imageView.layer.minificationFilter = .trilinear
-        imageView.layer.cornerRadius = target.isMac ? 6 : 18
-        imageView.layer.cornerCurve = .continuous
-        imageView.clipsToBounds = true
-        scroll.addSubview(imageView)
 
         keyField.alpha = 0.02
         keyField.frame = CGRect(x: -100, y: 0, width: 10, height: 10)
@@ -102,34 +111,76 @@ final class RemoteScreenUIView: UIView, UIScrollViewDelegate, UIGestureRecognize
 
         installGestures()
 
-        connection.setLiveHandler(target.id) { [weak self] img in self?.show(img) }
-        if let t = connection.thumbs[target.id] { show(t, countFrame: false) }
+        connection.setLiveHandler(target.id) { [weak self] img, live in self?.show(img, live: live) }
+        if let t = connection.thumbs[target.id] { show(t, live: false) }
+        video.onKeyFrame = { [weak self] size in self?.videoStarted(size) }
+        connection.setVideo(target.id, video)
         fpsTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             guard let self else { return }
             MainActor.assumeIsolated {
-                self.controller?.fps = self.frameCount
+                let shown = self.frameCount + self.video.takeFrameCount()
                 self.frameCount = 0
+                if self.controller?.fps != shown { self.controller?.fps = shown }
+                if shown > 0, self.videoActive, self.controller?.hasFrame == false { self.controller?.hasFrame = true }
             }
         }
+        // The video decoder is shut down while the app is in the background.
+        foregroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.video.reset()
+        }
     }
+
+    private var foregroundObserver: NSObjectProtocol?
 
     required init?(coder: NSCoder) { fatalError() }
 
     func detach() {
         stopMomentum()
         fpsTimer?.invalidate()
+        if let foregroundObserver { NotificationCenter.default.removeObserver(foregroundObserver) }
+        foregroundObserver = nil
         connection?.setLiveHandler(target.id, nil)
+        connection?.setVideo(target.id, nil)
     }
 
-    private func show(_ img: UIImage, countFrame: Bool = true) {
-        imageView.image = img
-        if countFrame { frameCount += 1 }
-        // Only a live frame proves the picture is current; a cached thumbnail may be stale.
-        if countFrame, controller?.hasFrame == false { controller?.hasFrame = true }
-        if img.size != imageSize {
-            imageSize = img.size
-            setNeedsLayout()
+    /// A JPEG: part of a live stream (`live`), or a still to look at until the video starts.
+    private func show(_ img: UIImage, live: Bool) {
+        if videoActive {
+            // Video is running; stills are only for the device list. A live JPEG means the host
+            // had to give up on video — switch back to pictures.
+            guard live else { return }
+            videoActive = false
         }
+        imageView.isHidden = false
+        imageView.image = img
+        if live {
+            frameCount += 1
+            // Only a live frame proves the picture is current; a cached thumbnail may be stale.
+            if controller?.hasFrame == false { controller?.hasFrame = true }
+        }
+        setPictureSize(img.size)
+    }
+
+    private func videoStarted(_ size: CGSize) {
+        setPictureSize(size)
+        if controller?.hasFrame == false { controller?.hasFrame = true }
+        guard !videoActive else { return }
+        videoActive = true
+        // Give the first frame a moment to reach the screen before uncovering it.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+            guard let self, self.videoActive else { return }
+            self.imageView.isHidden = true
+            self.imageView.image = nil
+        }
+    }
+
+    private func setPictureSize(_ size: CGSize) {
+        guard size != imageSize, size.width > 0, size.height > 0 else { return }
+        // Compare shapes, not pixels: the still and the video differ in resolution.
+        let changed = imageSize.width <= 0 || abs(size.width / size.height - imageSize.width / imageSize.height) > 0.01
+        imageSize = size
+        if changed { setNeedsLayout() }
     }
 
     // MARK: layout
@@ -144,21 +195,19 @@ final class RemoteScreenUIView: UIView, UIScrollViewDelegate, UIGestureRecognize
         var w = avail.width, h = w / aspect
         if h > avail.height { h = avail.height; w = h * aspect }
         if zoom == 1 {
-            imageView.frame = CGRect(x: avail.midX - w / 2, y: avail.midY - h / 2, width: w, height: h)
+            content.frame = CGRect(x: avail.midX - w / 2, y: avail.midY - h / 2, width: w, height: h)
             scroll.contentSize = bounds.size
         }
     }
 
-    func viewForZooming(in scrollView: UIScrollView) -> UIView? { imageView }
+    func viewForZooming(in scrollView: UIScrollView) -> UIView? { content }
 
     func scrollViewDidZoom(_ scrollView: UIScrollView) {
-        // Keep the image centered when smaller than the viewport.
+        // Keep the picture centered while it is smaller than the viewport.
         let b = scrollView.bounds.size
-        let f = imageView.frame
-        let offX = max((b.width - f.width) / 2, 0)
-        let offY = max((b.height - f.height) / 2, 0)
-        if f.width < b.width { imageView.center.x = b.width / 2 } else { _ = offX }
-        if f.height < b.height { imageView.center.y = b.height / 2 } else { _ = offY }
+        let f = content.frame
+        if f.width < b.width { content.center.x = b.width / 2 }
+        if f.height < b.height { content.center.y = b.height / 2 }
     }
 
     func resetZoom() {
@@ -181,11 +230,12 @@ final class RemoteScreenUIView: UIView, UIScrollViewDelegate, UIGestureRecognize
         scrollPan.minimumNumberOfTouches = 2
         scrollPan.maximumNumberOfTouches = 2
         scrollPan.delegate = self
-        let threeTap = UITapGestureRecognizer(target: self, action: #selector(onThreeTap))
-        threeTap.numberOfTouchesRequired = 2
-        threeTap.numberOfTapsRequired = 2
-        twoTap.require(toFail: threeTap)
-        for g in [tap, twoTap, long, pan, scrollPan, threeTap] { imageView.addGestureRecognizer(g) }
+        // Two fingers, twice: back to the unzoomed view.
+        let resetTap = UITapGestureRecognizer(target: self, action: #selector(onResetTap))
+        resetTap.numberOfTouchesRequired = 2
+        resetTap.numberOfTapsRequired = 2
+        twoTap.require(toFail: resetTap)
+        for g in [tap, twoTap, long, pan, scrollPan, resetTap] { content.addGestureRecognizer(g) }
         tap.require(toFail: long)
     }
 
@@ -194,13 +244,13 @@ final class RemoteScreenUIView: UIView, UIScrollViewDelegate, UIGestureRecognize
     }
 
     private func norm(_ p: CGPoint) -> CGPoint {
-        let b = imageView.bounds
+        let b = content.bounds
         return CGPoint(x: min(max(p.x / b.width, 0), 1), y: min(max(p.y / b.height, 0), 1))
     }
 
     /// Remote points per on-screen point (for relative motion).
     private var remoteScale: CGFloat {
-        let w = imageView.frame.width
+        let w = content.frame.width
         return w > 0 ? CGFloat(target.width) / w : 1
     }
 
@@ -216,7 +266,7 @@ final class RemoteScreenUIView: UIView, UIScrollViewDelegate, UIGestureRecognize
         v.layer.borderColor = color.withAlphaComponent(0.9).cgColor
         v.backgroundColor = color.withAlphaComponent(0.18)
         v.isUserInteractionEnabled = false
-        let local = imageView.convert(p, to: self)
+        let local = content.convert(p, to: self)
         v.center = local
         addSubview(v)
         UIView.animate(withDuration: 0.35, animations: {
@@ -226,7 +276,7 @@ final class RemoteScreenUIView: UIView, UIScrollViewDelegate, UIGestureRecognize
 
     @objc private func onTap(_ g: UITapGestureRecognizer) {
         stopMomentum()
-        let p = g.location(in: imageView)
+        let p = g.location(in: content)
         let n = norm(p)
         UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.5)
         if target.isMac && trackpadMode {
@@ -239,17 +289,17 @@ final class RemoteScreenUIView: UIView, UIScrollViewDelegate, UIGestureRecognize
 
     @objc private func onTwoFingerTap(_ g: UITapGestureRecognizer) {
         guard target.isMac else { return }
-        let p = g.location(in: imageView)
+        let p = g.location(in: content)
         let n = norm(p)
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         if trackpadMode { send(["k": "click", "button": "right"]) }
         else { send(["k": "tap", "x": n.x, "y": n.y, "button": "right"]); ripple(at: p, color: .systemPurple) }
     }
 
-    @objc private func onThreeTap() { resetZoom() }
+    @objc private func onResetTap() { resetZoom() }
 
     @objc private func onLongPress(_ g: UILongPressGestureRecognizer) {
-        let p = g.location(in: imageView)
+        let p = g.location(in: content)
         let n = norm(p)
         if target.isMac {
             if trackpadMode {
@@ -307,7 +357,7 @@ final class RemoteScreenUIView: UIView, UIScrollViewDelegate, UIGestureRecognize
     }
 
     @objc private func onPan(_ g: UIPanGestureRecognizer) {
-        let p = g.location(in: imageView)
+        let p = g.location(in: content)
         if target.isMac {
             if trackpadMode {
                 if g.state == .began { lastPan = p; return }
@@ -321,7 +371,7 @@ final class RemoteScreenUIView: UIView, UIScrollViewDelegate, UIGestureRecognize
         } else {
             switch g.state {
             case .began:
-                let t = g.translation(in: imageView)
+                let t = g.translation(in: content)
                 panStart = CGPoint(x: p.x - t.x, y: p.y - t.y)
                 panStartTime = Date().addingTimeInterval(-0.05)
             case .ended:
@@ -336,8 +386,8 @@ final class RemoteScreenUIView: UIView, UIScrollViewDelegate, UIGestureRecognize
 
     private func drawTrail(from a: CGPoint, to b: CGPoint) {
         let path = UIBezierPath()
-        path.move(to: imageView.convert(a, to: self))
-        path.addLine(to: imageView.convert(b, to: self))
+        path.move(to: content.convert(a, to: self))
+        path.addLine(to: content.convert(b, to: self))
         let layer = CAShapeLayer()
         layer.path = path.cgPath
         layer.strokeColor = UIColor.white.withAlphaComponent(0.7).cgColor
@@ -358,7 +408,7 @@ final class RemoteScreenUIView: UIView, UIScrollViewDelegate, UIGestureRecognize
 
     /// Content follows the finger 1:1 (natural scrolling); a flick keeps gliding.
     private func handleScroll(_ g: UIPanGestureRecognizer, anchored: Bool) {
-        let t = g.translation(in: imageView)
+        let t = g.translation(in: content)
         let s = remoteScale
         switch g.state {
         case .began:
@@ -366,7 +416,7 @@ final class RemoteScreenUIView: UIView, UIScrollViewDelegate, UIGestureRecognize
             lastScroll = t
             pendingScroll = .zero
             if anchored {
-                let p = g.location(in: imageView)
+                let p = g.location(in: content)
                 scrollAnchor = norm(CGPoint(x: p.x - t.x, y: p.y - t.y))
             } else {
                 scrollAnchor = nil
@@ -378,7 +428,7 @@ final class RemoteScreenUIView: UIView, UIScrollViewDelegate, UIGestureRecognize
             if Date().timeIntervalSince(lastScrollSent) > 1.0 / 60 { flushScroll() }
         case .ended:
             flushScroll()
-            let v = g.velocity(in: imageView)
+            let v = g.velocity(in: content)
             startMomentum(CGPoint(x: v.x * s, y: v.y * s))
         case .cancelled, .failed:
             flushScroll()
@@ -427,7 +477,7 @@ final class RemoteScreenUIView: UIView, UIScrollViewDelegate, UIGestureRecognize
     // MARK: keyboard
 
     func toggleKeyboard() {
-        if keyField.isFirstResponder { keyField.resignFirstResponder() } else { keyField.becomeFirstResponder() }
+        if keyField.isFirstResponder { _ = keyField.resignFirstResponder() } else { _ = keyField.becomeFirstResponder() }
     }
 
     private func sendText(_ s: String) {

@@ -57,6 +57,86 @@ enum StreamQuality: String, CaseIterable {
     var label: String { ["low": "流畅", "balanced": "均衡", "high": "清晰"][rawValue]! }
 }
 
+/// Everything that happens per frame, kept off the main thread: video goes straight to its
+/// decoder, JPEGs are decoded newest-first (a picture that is already out of date is skipped,
+/// never queued).
+final class StreamRouter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var task: URLSessionWebSocketTask?
+    private var videos: [String: VideoStream] = [:]
+    private var slots: [String: (data: Data, live: Bool)] = [:]
+    private var decoding = false
+    private var heard = Date()
+    private let decodeQueue = DispatchQueue(label: "decode", qos: .userInteractive)
+    /// Called on the decode queue.
+    var onImage: ((String, UIImage, Bool) -> Void)?
+
+    func attach(_ t: URLSessionWebSocketTask?) {
+        lock.lock(); defer { lock.unlock() }
+        task = t
+        heard = Date()
+        slots.removeAll()
+    }
+
+    func noteHeard() {
+        lock.lock(); heard = Date(); lock.unlock()
+    }
+
+    /// Seconds since the host last sent anything.
+    var silence: TimeInterval {
+        lock.lock(); defer { lock.unlock() }
+        return Date().timeIntervalSince(heard)
+    }
+
+    func setVideo(_ id: String, _ v: VideoStream?) {
+        lock.lock(); videos[id] = v; lock.unlock()
+    }
+
+    func send(_ obj: [String: Any]) {
+        lock.lock(); let t = task; lock.unlock()
+        t?.send(.string(HostConnection.json(obj))) { _ in }
+    }
+
+    /// `[u8 idLen][id][u8 flags][payload]` — flags: 1 live · 2 video · 4 key frame · 8 HEVC.
+    func handle(_ d: Data, from t: URLSessionWebSocketTask) {
+        guard d.count > 2 else { return }
+        let base = d.startIndex
+        let idLen = Int(d[base])
+        guard d.count > idLen + 2 else { return }
+        let id = String(decoding: d[base + 1 ..< base + 1 + idLen], as: UTF8.self)
+        let flags = d[base + 1 + idLen]
+        let body = base + 2 + idLen
+        if flags & 2 != 0 {
+            guard d.endIndex - body > 4 else { return }
+            let seq = d[body ..< body + 4].reduce(UInt32(0)) { $0 << 8 | UInt32($1) }
+            // Tell the host right away: this is how it knows the link is keeping up.
+            t.send(.string(HostConnection.json(["t": "ack", "target": id, "seq": seq]))) { _ in }
+            lock.lock(); let v = videos[id]; lock.unlock()
+            v?.receive(seq: seq, key: flags & 4 != 0, hevc: flags & 8 != 0, payload: d[(body + 4)...])
+            return
+        }
+        lock.lock()
+        guard t === task else { lock.unlock(); return }
+        slots[id] = (d[body...], flags & 1 != 0)
+        let start = !decoding
+        if start { decoding = true }
+        lock.unlock()
+        if start { decodeQueue.async { self.drain() } }
+    }
+
+    private func drain() {
+        while true {
+            lock.lock()
+            guard let next = slots.first else { decoding = false; lock.unlock(); return }
+            slots[next.key] = nil
+            lock.unlock()
+            if let img = UIImage(data: next.value.data)?.preparingForDisplay() {
+                onImage?(next.key, img, next.value.live)
+            }
+        }
+    }
+}
+
 /// One WebSocket connection to a MagiHost running on a Mac.
 @MainActor
 final class HostConnection: ObservableObject {
@@ -78,13 +158,13 @@ final class HostConnection: ObservableObject {
     private var task: URLSessionWebSocketTask?
     private let session: URLSession
     private var subs: [String: (mode: String, quality: StreamQuality)] = [:]
-    private var liveHandlers: [String: (UIImage) -> Void] = [:]
+    private var liveHandlers: [String: (UIImage, Bool) -> Void] = [:]
+    private let router = StreamRouter()
     private var generation = 0
     private var pingTimer: Timer?
     private var retryWork: DispatchWorkItem?
-    private var retryDelay: TimeInterval = 1
+    private var retryDelay: TimeInterval = 0.5
     private var wantConnected = false
-    private let decodeQueue = DispatchQueue(label: "decode", qos: .userInteractive)
 
     init(host: SavedHost) {
         self.host = host
@@ -92,6 +172,9 @@ final class HostConnection: ObservableObject {
         cfg.waitsForConnectivity = false
         cfg.timeoutIntervalForRequest = 6
         session = URLSession(configuration: cfg)
+        router.onImage = { [weak self] id, img, live in
+            Task { @MainActor in self?.deliver(id, img, live) }
+        }
     }
 
     func update(host: SavedHost) { self.host = host }
@@ -100,8 +183,28 @@ final class HostConnection: ObservableObject {
 
     func connect() {
         wantConnected = true
-        if state == .connected || state == .connecting { return }
+        if state == .connecting { return }
+        if state == .connected { verify(); return }
         attempt()
+    }
+
+    /// "Connected" may be stale — a socket usually doesn't survive the app being in the background,
+    /// and nobody tells us. Ask the host; if it stays silent, reconnect now instead of showing a
+    /// frozen picture.
+    private func verify() {
+        let gen = generation
+        send(["t": "ping", "ts": Date().timeIntervalSince1970 * 1000])
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            guard let self, gen == self.generation, self.state == .connected, self.router.silence > 1.4 else { return }
+            self.dropped()
+        }
+    }
+
+    private func dropped() {
+        state = .failed("连接已断开，正在重连…")
+        retryWork?.cancel()
+        retryDelay = 0.5
+        if wantConnected { attempt() } else { teardown() }
     }
 
     func disconnect() {
@@ -114,6 +217,7 @@ final class HostConnection: ObservableObject {
     private func teardown() {
         generation += 1
         pingTimer?.invalidate(); pingTimer = nil
+        router.attach(nil)
         task?.cancel(with: .goingAway, reason: nil)
         task = nil
     }
@@ -124,29 +228,44 @@ final class HostConnection: ObservableObject {
         return a
     }
 
+    /// A finished handshake with the host, not yet adopted as the connection.
+    private struct Probe {
+        let task: URLSessionWebSocketTask
+        let address: String
+        let remote: Bool
+        var you: String?
+        var node: String?
+        var denied: String?
+    }
+
     private func attempt() {
         teardown()
         state = .connecting
         let gen = generation
         let addrs = orderedAddresses
         let node = host.nodeId
+        let port = host.port
         Task { @MainActor in
+            // The remote tunnel is prepared while the local addresses are tried, all of them at
+            // once: away from home nobody waits for one dead address after another.
             let remote: Task<Int, Error>? = node.map { id in Task { try await RemoteTunnel.open(id) } }
-            for addr in addrs {
-                guard gen == self.generation, self.wantConnected else { return }
-                if await self.tryAddress(addr, port: self.host.port, remote: false, gen: gen) { return }
-            }
+            var found = await self.race(addrs, port: port, timeout: node == nil ? 4 : 2.5)
             var why = ""
-            if let remote {
+            if found == nil, let remote {
                 do {
-                    let port = try await remote.value
-                    guard gen == self.generation, self.wantConnected else { return }
-                    if await self.tryAddress("127.0.0.1", port: port, remote: true, gen: gen) { return }
+                    let tunnelPort = try await remote.value
+                    if gen == self.generation, self.wantConnected {
+                        found = await self.probe("127.0.0.1", port: tunnelPort, remote: true, timeout: 10)
+                    }
                 } catch {
                     why = error.localizedDescription
                 }
             }
-            guard gen == self.generation else { return }
+            guard gen == self.generation, self.wantConnected else { found?.task.cancel(); return }
+            if let found {
+                self.adopt(found, gen: gen)
+                return
+            }
             if node == nil {
                 self.state = .failed("连不上 \(self.host.name)。请确认 Mac 上 MagiHost 正在运行、手机和 Mac 在同一网络。连上一次后，以后在任何网络都能远程连接。")
             } else {
@@ -156,51 +275,92 @@ final class HostConnection: ObservableObject {
         }
     }
 
+    /// Tries every address at the same time and keeps the first that answers. The address that
+    /// worked last time gets a small head start so it wins when several are good.
+    private func race(_ addrs: [String], port: Int, timeout: Double) async -> Probe? {
+        await withTaskGroup(of: Probe?.self) { group in
+            for (i, addr) in addrs.enumerated() {
+                group.addTask { @MainActor in
+                    if i > 0 { try? await Task.sleep(nanoseconds: 120_000_000) }
+                    if Task.isCancelled { return nil }
+                    return await self.probe(addr, port: port, remote: false, timeout: timeout)
+                }
+            }
+            var winner: Probe?
+            for await result in group {
+                guard let result else { continue }
+                if winner == nil {
+                    winner = result
+                    group.cancelAll()
+                } else {
+                    result.task.cancel()
+                }
+            }
+            return winner
+        }
+    }
+
     private func hostPart(_ addr: String) -> String {
         addr.contains(":") && !addr.contains(".") ? "[\(addr)]" : addr
     }
 
-    private func tryAddress(_ addr: String, port: Int, remote: Bool, gen: Int) async -> Bool {
-        guard let url = URL(string: "ws://\(hostPart(addr)):\(port)/") else { return false }
+    private func probe(_ addr: String, port: Int, remote: Bool, timeout: Double) async -> Probe? {
+        guard let url = URL(string: "ws://\(hostPart(addr)):\(port)/") else { return nil }
         let t = session.webSocketTask(with: url)
         t.maximumMessageSize = 16 * 1024 * 1024
-        task = t
         t.resume()
-        let hello: [String: Any] = ["t": "hello", "token": host.token, "client": "ios"]
+        // "video": this app can show hardware video, in order of preference.
+        let hello: [String: Any] = ["t": "hello", "token": host.token, "client": "ios", "video": ["hevc", "h264"]]
         do {
-            try await t.send(.string(Self.json(hello)))
-            // LAN addresses fail fast when we're away; the remote tunnel is already up by now.
-            let first = try await withTimeout(seconds: remote ? 10 : (host.nodeId == nil ? 4 : 2.5)) { try await t.receive() }
-            guard gen == generation else { t.cancel(); return false }
-            guard case .string(let s) = first, let obj = Self.parse(s) else { t.cancel(); return false }
-            if obj["t"] as? String == "error" {
-                state = .failed(obj["msg"] as? String ?? "认证失败")
+            let first = try await withTimeout(seconds: timeout) {
+                try await t.send(.string(Self.json(hello)))
+                return try await t.receive()
+            }
+            guard case .string(let s) = first, let obj = Self.parse(s) else { t.cancel(); return nil }
+            var p = Probe(task: t, address: addr, remote: remote)
+            switch obj["t"] as? String {
+            case "welcome":
+                p.you = (obj["you"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                p.node = (obj["node"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            case "error":
+                p.denied = obj["msg"] as? String ?? "认证失败"
+            default:
                 t.cancel()
-                return true // don't try other addresses with a bad token
+                return nil
             }
-            guard obj["t"] as? String == "welcome" else { t.cancel(); return false }
-            if !remote { peerIP = (obj["you"] as? String).flatMap { $0.isEmpty ? nil : $0 } }
-            if let n = obj["node"] as? String, !n.isEmpty, n != host.nodeId {
-                // Learned the Mac's remote ID: from now on it's reachable from any network.
-                host.nodeId = n
-                onHostUpdated?(host)
-            }
+            return p
         } catch {
             t.cancel()
-            return false
+            return nil
+        }
+    }
+
+    private func adopt(_ p: Probe, gen: Int) {
+        if let denied = p.denied {
+            // A bad token will not get better by retrying.
+            p.task.cancel()
+            state = .failed(denied)
+            return
+        }
+        task = p.task
+        router.attach(p.task)
+        if !p.remote { peerIP = p.you }
+        if let n = p.node, n != host.nodeId {
+            // Learned the Mac's remote ID: from now on it's reachable from any network.
+            host.nodeId = n
+            onHostUpdated?(host)
         }
         state = .connected
-        retryDelay = 1
-        viaTunnel = remote
+        retryDelay = 0.5
+        viaTunnel = p.remote
         updateRoute()
-        if !remote, host.lastGoodAddress != addr {
-            host.lastGoodAddress = addr
+        if !p.remote, host.lastGoodAddress != p.address {
+            host.lastGoodAddress = p.address
             onHostUpdated?(host)
         }
         for (id, s) in subs { sendSub(id, s.mode, s.quality) }
         startPing()
-        receiveLoop(t, gen: gen)
-        return true
+        receiveLoop(p.task, gen: gen)
     }
 
     private func scheduleRetry() {
@@ -217,23 +377,29 @@ final class HostConnection: ObservableObject {
         retryDelay = min(retryDelay * 2, 15)
     }
 
-    private func receiveLoop(_ t: URLSessionWebSocketTask, gen: Int) {
+    /// Runs on the socket's own queue: pictures never wait for the main thread.
+    nonisolated private func receiveLoop(_ t: URLSessionWebSocketTask, gen: Int) {
         t.receive { [weak self] result in
-            Task { @MainActor in
-                guard let self, gen == self.generation else { return }
-                switch result {
-                case .failure:
+            guard let self else { return }
+            switch result {
+            case .failure:
+                Task { @MainActor in
+                    guard gen == self.generation else { return }
                     self.state = .failed("连接已断开，正在重连…")
                     self.teardown()
                     self.scheduleRetry()
-                case .success(let msg):
-                    switch msg {
-                    case .string(let s): self.handleText(s)
-                    case .data(let d): self.handleFrame(d)
-                    @unknown default: break
-                    }
-                    self.receiveLoop(t, gen: gen)
                 }
+            case .success(let msg):
+                self.router.noteHeard()
+                switch msg {
+                case .data(let d): self.router.handle(d, from: t)
+                case .string(let s):
+                    Task { @MainActor in
+                        if gen == self.generation { self.handleText(s) }
+                    }
+                @unknown default: break
+                }
+                self.receiveLoop(t, gen: gen)
             }
         }
     }
@@ -242,19 +408,29 @@ final class HostConnection: ObservableObject {
         pingTimer?.invalidate()
         pingTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
             Task { @MainActor in
-                self?.send(["t": "ping", "ts": Date().timeIntervalSince1970 * 1000])
-                self?.updateRoute()
+                guard let self, self.state == .connected else { return }
+                // The host answers every ping, so a long silence means the link is dead even
+                // though the socket hasn't noticed yet.
+                if self.router.silence > 8 { self.dropped(); return }
+                self.send(["t": "ping", "ts": Date().timeIntervalSince1970 * 1000])
+                self.updateRoute()
             }
         }
     }
 
     private func updateRoute() {
-        guard viaTunnel, let id = host.nodeId else { route = "局域网"; return }
-        switch RemoteTunnel.route(id)?.0 {
-        case .direct: route = "远程 · 直连"
-        case .relay: route = "远程 · 中继"
-        case nil: route = "远程"
+        let now: String
+        if viaTunnel, let id = host.nodeId {
+            switch RemoteTunnel.route(id)?.0 {
+            case .direct: now = "远程 · 直连"
+            case .relay: now = "远程 · 中继"
+            case nil: now = "远程"
+            }
+        } else {
+            now = "局域网"
         }
+        // Publishing an unchanged value would still redraw every screen that shows this connection.
+        if route != now { route = now }
     }
 
     // MARK: messages
@@ -269,7 +445,8 @@ final class HostConnection: ObservableObject {
             }
         case "pong":
             if let ts = obj["ts"] as? Double {
-                rttMs = Int(Date().timeIntervalSince1970 * 1000 - ts)
+                let ms = max(0, Int(Date().timeIntervalSince1970 * 1000 - ts))
+                if rttMs != ms { rttMs = ms }
             }
         case "shot":
             if let req = obj["req"] as? Int, let cb = shotCallbacks.removeValue(forKey: req) {
@@ -282,28 +459,14 @@ final class HostConnection: ObservableObject {
         }
     }
 
-    private func handleFrame(_ d: Data) {
-        guard d.count > 2 else { return }
-        let idLen = Int(d[d.startIndex])
-        guard d.count > idLen + 2 else { return }
-        let idData = d.subdata(in: d.startIndex + 1 ..< d.startIndex + 1 + idLen)
-        let id = String(decoding: idData, as: UTF8.self)
-        let jpeg = d.subdata(in: d.startIndex + 2 + idLen ..< d.endIndex)
-        let wantsLive = liveHandlers[id] != nil
-        let wantsThumb = subs[id]?.mode == "thumb" || thumbs[id] == nil
-        guard wantsLive || wantsThumb else { return }
-        decodeQueue.async {
-            guard let img = UIImage(data: jpeg)?.preparingForDisplay() else { return }
-            Task { @MainActor in
-                if let h = self.liveHandlers[id] {
-                    h(img)
-                    // Keep the thumbnail roughly fresh without re-rendering the grid every frame.
-                    if self.thumbs[id] == nil { self.thumbs[id] = img }
-                    self.pendingThumb[id] = img
-                } else {
-                    self.thumbs[id] = img
-                }
-            }
+    private func deliver(_ id: String, _ img: UIImage, _ live: Bool) {
+        if let h = liveHandlers[id] {
+            h(img, live)
+            // Keep the thumbnail roughly fresh without re-rendering the grid every frame.
+            if thumbs[id] == nil { thumbs[id] = img }
+            pendingThumb[id] = img
+        } else {
+            thumbs[id] = img
         }
     }
 
@@ -320,9 +483,20 @@ final class HostConnection: ObservableObject {
         send(["t": "sub", "target": id, "mode": mode, "quality": quality.rawValue])
     }
 
-    func setLiveHandler(_ id: String, _ h: ((UIImage) -> Void)?) {
+    /// `h` gets every decoded JPEG for the target; the flag says whether it is part of a live
+    /// stream (as opposed to a thumbnail / first picture while video is starting).
+    func setLiveHandler(_ id: String, _ h: ((UIImage, Bool) -> Void)?) {
         liveHandlers[id] = h
         if h == nil, let img = pendingThumb.removeValue(forKey: id) { thumbs[id] = img }
+    }
+
+    /// Where this target's hardware video goes while its screen is open.
+    func setVideo(_ id: String, _ v: VideoStream?) {
+        if let v {
+            let router = router
+            v.requestKey = { router.send(["t": "key", "target": id]) }
+        }
+        router.setVideo(id, v)
     }
 
     func input(_ id: String, _ e: [String: Any]) {
@@ -355,11 +529,11 @@ final class HostConnection: ObservableObject {
 
     // MARK: utils
 
-    static func json(_ obj: [String: Any]) -> String {
+    nonisolated static func json(_ obj: [String: Any]) -> String {
         (try? JSONSerialization.data(withJSONObject: obj)).map { String(decoding: $0, as: UTF8.self) } ?? "{}"
     }
 
-    static func parse(_ s: String) -> [String: Any]? {
+    nonisolated static func parse(_ s: String) -> [String: Any]? {
         (try? JSONSerialization.jsonObject(with: Data(s.utf8))) as? [String: Any]
     }
 }
