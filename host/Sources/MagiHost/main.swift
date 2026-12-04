@@ -72,6 +72,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                      action: #selector(setAgentKey), keyEquivalent: "").target = self
         let ai = NSMenuItem(title: "AI 接入", action: nil, keyEquivalent: "")
         let sub = NSMenu()
+        // One step: the app gets a pass of its own and its configuration is written for it.
+        for (key, title) in [("claude-code", "Claude Code"), ("claude-desktop", "Claude 桌面版"), ("codex", "Codex"), ("cursor", "Cursor")] {
+            let item = NSMenuItem(title: "一键接入 \(title)", action: #selector(connectApp(_:)), keyEquivalent: "")
+            item.target = self; item.representedObject = key
+            sub.addItem(item)
+        }
+        // Conversations that run in the cloud go through the gateway that scripts/deploy-gateway.sh set up.
+        if let gw = Self.gateway {
+            let cloud = NSMenuItem(title: "云端对话（Claude 网页版 / ChatGPT）", action: nil, keyEquivalent: "")
+            let more = NSMenu()
+            let url = NSMenuItem(title: "复制连接器地址", action: #selector(copyText(_:)), keyEquivalent: "")
+            url.target = self; url.representedObject = gw.url
+            let pass = NSMenuItem(title: "复制登录口令", action: #selector(copyText(_:)), keyEquivalent: "")
+            pass.target = self; pass.representedObject = gw.pass
+            let how = NSMenuItem(title: "怎么用…", action: #selector(cloudHelp), keyEquivalent: "")
+            how.target = self
+            more.addItem(url); more.addItem(pass); more.addItem(.separator()); more.addItem(how)
+            cloud.submenu = more
+            sub.addItem(cloud)
+        }
+        sub.addItem(.separator())
         for g in Grants.all {
             let what = g.level == "view" ? "只能查看" : g.unlock ? "可操作，可解锁手机" : "可操作"
             let item = NSMenuItem(title: "\(g.name) — \(what)", action: nil, keyEquivalent: "")
@@ -85,7 +106,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             sub.addItem(item)
         }
         if !sub.items.isEmpty { sub.addItem(.separator()) }
-        sub.addItem(withTitle: "新建接入…", action: #selector(newGrant), keyEquivalent: "").target = self
+        sub.addItem(withTitle: "手动新建接入（连接串）…", action: #selector(newGrant), keyEquivalent: "").target = self
         ai.submenu = sub
         menu.addItem(ai)
         menu.addItem(withTitle: "打开日志", action: #selector(openLog), keyEquivalent: "").target = self
@@ -166,6 +187,65 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let g = Grants.create(name: n.isEmpty ? "AI" : n, level: level.indexOfSelectedItem == 1 ? "view" : "control",
                               unlock: unlock.state == .on)
         copy(grant: g)
+    }
+
+    /// The magi-mcp that ships inside this app; AI apps are pointed at it.
+    private var helper: String? {
+        let p = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/magi-mcp").path
+        return FileManager.default.isExecutableFile(atPath: p) ? p : nil
+    }
+
+    @objc private func connectApp(_ item: NSMenuItem) {
+        guard let app = item.representedObject as? String else { return }
+        guard let helper else {
+            say("这个 MagiHost 里没有带 magi-mcp", "请用 scripts/build-host.sh 重新构建安装。")
+            return
+        }
+        // Off the main thread: the helper talks to this very process to get its pass.
+        DispatchQueue.global().async {
+            let r = Proc.run(helper, ["setup", app], timeout: 40, mergeErrors: true)
+            let out = r.out.trimmingCharacters(in: .whitespacesAndNewlines)
+            DispatchQueue.main.async {
+                if r.code == 0 {
+                    self.say("接入完成", out + "\n\n它可以查看并操作这台 Mac 和连着的手机（不能解锁手机）。随时可以在「AI 接入」菜单里撤销。")
+                } else {
+                    self.say("没有接入成功", out.replacingOccurrences(of: "magi-mcp: ", with: ""))
+                }
+            }
+        }
+    }
+
+    /// The cloud gateway of this Mac, if one was deployed: its connector address and sign-in passphrase.
+    private static var gateway: (url: String, pass: String)? {
+        guard let d = try? Data(contentsOf: HostConfig.dir.appendingPathComponent("gateway.json")),
+              let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+              let url = o["url"] as? String, let pass = o["passphrase"] as? String else { return nil }
+        return (url, pass)
+    }
+
+    @objc private func copyText(_ item: NSMenuItem) {
+        guard let text = item.representedObject as? String else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+    }
+
+    @objc private func cloudHelp() {
+        say("在云端对话里使用", """
+        1. 在这个菜单里点「复制连接器地址」。
+        2. Claude：设置 › 连接器 › 添加自定义连接器，粘贴地址。
+            ChatGPT：设置 › 应用与连接器 › 创建（需要先打开开发者模式），粘贴地址。
+        3. 它会打开一个登录页，回到这个菜单点「复制登录口令」，粘贴进去。
+
+        之后在手机或网页上的对话里就能让 AI 查看和操作这台 Mac 和连着的手机。        不想让它再用时，撤销「云端网关」这个接入即可。
+        """)
+    }
+
+    private func say(_ title: String, _ text: String) {
+        let a = NSAlert()
+        a.messageText = title
+        a.informativeText = text
+        NSApp.activate(ignoringOtherApps: true)
+        a.runModal()
     }
 
     private func copy(grant g: ClientGrant) {

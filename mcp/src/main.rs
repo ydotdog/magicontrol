@@ -2,6 +2,7 @@
 //!
 //!   magi-mcp                 talk MCP on stdin/stdout (what desktop AI apps start)
 //!   magi-mcp serve           talk MCP over HTTP; with --public-url it is a gateway that cloud AIs sign in to
+//!   magi-mcp setup <app>     on the Mac with MagiHost: connect an AI app in one step
 //!   magi-mcp check           connect once and list the devices
 //!   magi-mcp save <link>     remember the connection string from MagiHost's "AI 接入" menu
 
@@ -9,6 +10,7 @@ mod host;
 mod http;
 mod oauth;
 mod rpc;
+mod setup;
 mod tools;
 
 use std::path::PathBuf;
@@ -23,6 +25,11 @@ const HELP: &str = "magi-mcp: let an AI operate the devices behind MagiHost (Mod
   magi-mcp serve [--listen 127.0.0.1:7790] [--public-url https://...] [--passphrase ...]
                                          MCP over HTTP at /mcp. With --public-url: a gateway with sign-in
                                          (OAuth) for cloud AIs, to be put behind an HTTPS reverse proxy.
+  magi-mcp setup APP [--view] [--unlock]  on the Mac that runs MagiHost: give an AI app its own pass and
+                                         write its configuration. APP: claude-code, claude-desktop, codex,
+                                         cursor, or all (every one found).
+  magi-mcp grant [--name N] [--view] [--unlock]
+                                         on that Mac: create a pass and print its connection string
   magi-mcp check                         connect once and list the devices
   magi-mcp save LINK                     remember the connection string
 
@@ -38,6 +45,9 @@ struct Args {
     listen: String,
     public: Option<String>,
     pass: Option<String>,
+    name: Option<String>,
+    view: bool,
+    unlock: bool,
 }
 
 fn args() -> Result<Args, String> {
@@ -50,6 +60,9 @@ fn args() -> Result<Args, String> {
         listen: "127.0.0.1:7790".into(),
         public: None,
         pass: std::env::var("MAGI_PASSPHRASE").ok().filter(|s| !s.is_empty()),
+        name: None,
+        view: false,
+        unlock: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(x) = it.next() {
@@ -60,6 +73,9 @@ fn args() -> Result<Args, String> {
             "--listen" => a.listen = value("--listen")?,
             "--public-url" => a.public = Some(value("--public-url")?.trim_end_matches('/').to_string()),
             "--passphrase" => a.pass = Some(value("--passphrase")?),
+            "--name" => a.name = Some(value("--name")?),
+            "--view" => a.view = true,
+            "--unlock" => a.unlock = true,
             "-h" | "--help" | "help" => a.cmd = "help".into(),
             s if s.starts_with("--") => return Err(format!("Unknown option {s}")),
             s if a.cmd.is_empty() => a.cmd = s.to_string(),
@@ -134,6 +150,15 @@ async fn run() -> Result<(), String> {
             let path = a.data.join("link");
             write_private(&path, s)?;
             println!("Saved to {}", path.display());
+        }
+        "setup" => {
+            let app = a.rest.first().map(String::as_str).unwrap_or("all");
+            println!("{}", setup::run(app, a.view, a.unlock && !a.view).await?);
+        }
+        "grant" => println!("{}", setup::grant(a.name.as_deref().unwrap_or("AI"), a.view, a.unlock && !a.view).await?),
+        "revoke" => {
+            let name = a.rest.first().ok_or("Usage: magi-mcp revoke <name>")?;
+            println!("Revoked {} pass(es) named \"{name}\"", setup::revoke(name).await?);
         }
         "check" => {
             let host = Host::connect(link(&a)?, "magi-mcp check");

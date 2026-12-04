@@ -181,7 +181,7 @@ final class ClientSession {
                 you = "\(h)".components(separatedBy: "%").first ?? ""
             }
             // "you" = the client's address as seen here; a phone uses it to spot itself in the list.
-            var welcome: [String: Any] = ["t": "welcome", "host": Host.current().localizedName ?? "Mac", "version": 3, "you": you, "node": RemoteLink.id ?? ""]
+            var welcome: [String: Any] = ["t": "welcome", "host": Host.current().localizedName ?? "Mac", "version": 4, "you": you, "node": RemoteLink.id ?? ""]
             if let g = grant { welcome["grant"] = ["id": g.id, "name": g.name, "level": g.level, "unlock": g.unlock] }
             sendJSON(welcome)
             sendTargets(Hub.shared.targetInfos())
@@ -238,6 +238,22 @@ final class ClientSession {
             t.control(action)
         case "agent":
             Agents.handle(obj, from: self)
+        case "grant":
+            // Only the owner gets here (gate() turns passes away): magi-mcp setting up an AI app on this Mac.
+            let name = (obj["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if obj["op"] as? String == "revoke" {
+                let gone = Grants.all.filter { $0.name == name }
+                gone.forEach { Grants.revoke($0.id) }
+                sendJSON(["t": "grant", "req": obj["req"] ?? 0, "revoked": gone.count])
+                return
+            }
+            guard obj["op"] as? String == "create" else { return }
+            if obj["replace"] as? Bool == true {
+                for old in Grants.all where old.name == name { Grants.revoke(old.id) }
+            }
+            let g = Grants.create(name: name.isEmpty ? "AI" : String(name.prefix(60)), level: obj["level"] as? String ?? "control",
+                                  unlock: obj["unlock"] as? Bool ?? false)
+            sendJSON(["t": "grant", "req": obj["req"] ?? 0, "id": g.id, "link": Grants.link(g, port: HostConfig.load().port)])
         case "shot":
             guard let id = obj["target"] as? String, let t = Hub.shared.targets[id] else { return }
             let req = obj["req"] ?? 0

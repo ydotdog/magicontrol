@@ -1,6 +1,6 @@
 #!/bin/bash
 # Build magi-mcp (lets an AI operate the devices through MagiHost) and install it to ~/.local/bin.
-# To build for a Linux server instead, run `cargo build --release` in mcp/ on that machine.
+# For the cloud gateway on a Linux server, use scripts/deploy-gateway.sh instead.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT/mcp"

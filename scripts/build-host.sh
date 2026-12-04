@@ -11,6 +11,9 @@ APP="$ROOT/build/MagiHost.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp .build/release/MagiHost "$APP/Contents/MacOS/MagiHost"
+# magi-mcp rides inside the app: the "AI 接入" menu points AI apps at this copy.
+(cd "$ROOT/mcp" && cargo build --release)
+cp "$ROOT/mcp/target/release/magi-mcp" "$APP/Contents/MacOS/magi-mcp"
 # Android control: the scrcpy server that gets pushed to the phone (version must match AndroidTarget).
 cp "$("$ROOT/scripts/fetch-scrcpy.sh" | tail -1)" "$APP/Contents/Resources/scrcpy-server"
 cat > "$APP/Contents/Info.plist" <<PLIST
@@ -32,6 +35,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 PLIST
 IDENTITY="${SIGN_IDENTITY:-$(security find-identity -v -p codesigning | grep -m1 'Apple Development' | sed -E 's/.*"(.*)"/\1/')}"
 if [ -n "$IDENTITY" ]; then
+  codesign --force --options runtime --sign "$IDENTITY" "$APP/Contents/MacOS/magi-mcp"
   codesign --force --options runtime --sign "$IDENTITY" "$APP"
 else
   codesign --force --sign - "$APP"

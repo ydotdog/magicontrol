@@ -58,36 +58,28 @@ MagiHost 菜单栏 › **显示配对二维码**，用控制端 iPhone 的相机
 
 `mcp/` 里的 `magi-mcp` 把这台 Mac 和它带的手机变成 AI 可以调用的工具（[MCP](https://modelcontextprotocol.io)）。任何支持 MCP 的 AI 应用——Claude、ChatGPT、Claude Code、Codex、Cursor 等——都可以在对话里直接看屏幕、点按、输入，或者把一整件事交给主机上的 Agent 去做。
 
-**1. 发一个接入凭证。** MagiHost 菜单栏 › **AI 接入** › **新建接入…**，起个名字，选“可以操作设备”或“只能查看”，以及是否允许用保存的密码解锁手机。连接串（`magi:?t=…`）会复制到剪贴板。每个 AI 应用发一个，随时可以在同一个菜单里撤销，撤销后立刻断开。它和手机配对码是两回事：凭证不能启停设备、不能设置或读取锁屏密码。
+**装在这台 Mac 上的 AI 应用：点一下。** MagiHost 菜单栏 › **AI 接入** › **一键接入 Claude Code / Claude 桌面版 / Codex / Cursor**。MagiHost 会给这个应用单独发一张通行证，并替你写好它的配置，不需要复制任何东西；新开一个会话（Claude 桌面版要重启一次）就能用。`magi-mcp` 随 MagiHost.app 一起安装，不用另外装。命令行里等价的是 `magi-mcp setup claude-code`（或 `claude-desktop`、`codex`、`cursor`、`all`）。
 
-**2. 安装。** `./scripts/build-mcp.sh`（装到 `~/.local/bin/magi-mcp`），然后 `magi-mcp save '<连接串>'`，用 `magi-mcp check` 确认能连上。
+每个应用一张通行证，都列在 **AI 接入** 菜单里，随时可以撤销，撤销后立刻断开。一键接入发的通行证可以操作设备、不能解锁手机；要“只能查看”或“允许解锁”，用 `magi-mcp setup <应用> --view` / `--unlock`。通行证和手机配对码是两回事：它不能启停设备，不能设置或读取锁屏密码。
 
-**3. 接到 AI 应用里**，三种方式：
+**别的电脑上的 AI 应用：一条连接串。** 菜单 › **AI 接入** › **手动新建接入（连接串）…**，连接串（`magi:?t=…`）会复制到剪贴板。在那台电脑上装好 `magi-mcp`（`./scripts/build-mcp.sh`），执行 `magi-mcp save '<连接串>'`，再把 AI 应用的 MCP 命令指向 `magi-mcp`（例如 `claude mcp add magicontrol -- ~/.local/bin/magi-mcp`）。它会自动走加密隧道连回这台 Mac，不需要公网地址。`magi-mcp check` 可以确认连得上。
 
-- **装在电脑上的 AI 应用**（Claude Code、Claude 桌面版、Codex、Cursor…）：让它启动 `magi-mcp`。在本机直连 MagiHost；在别的电脑上自动走加密隧道，不需要公网地址。
+**只认网址的本机应用：** `magi-mcp serve`，地址填 `http://127.0.0.1:7790/mcp`（只接受本机请求）。
 
-  ```bash
-  claude mcp add magicontrol -- ~/.local/bin/magi-mcp          # Claude Code
-  ```
-  ```json
-  { "mcpServers": { "magicontrol": { "command": "/Users/you/.local/bin/magi-mcp" } } }
-  ```
-  没有执行过 `save` 的话，用环境变量 `MAGI_LINK` 或 `--link` 传连接串。
+**云端的对话**（Claude 网页版和手机 App、ChatGPT 的自定义连接器）：它们从厂商的服务器访问你，所以需要一个公网 HTTPS 地址，由一台有公网 IP 的 Linux 服务器（VPS 即可，不必是这台 Mac）充当网关。准备一个指向那台服务器的域名，然后在这台 Mac 上执行一条命令：
 
-- **只认网址的本机应用**：`magi-mcp serve`，地址填 `http://127.0.0.1:7790/mcp`（只接受本机请求）。
+```bash
+./scripts/deploy-gateway.sh <ssh 主机名> <域名>      # 例如 ./scripts/deploy-gateway.sh my-vps magi.example.com
+```
 
-- **云端的对话**（claude.ai、ChatGPT 的自定义连接器，手机上也能用）：它们从厂商的服务器访问你，所以需要一个公网 HTTPS 地址。在任意一台有域名的机器（VPS 即可，不必是这台 Mac）上运行网关：
+它会编译 Linux 版 `magi-mcp`、在这台 Mac 上为网关发一张名为“云端网关”的通行证、在服务器上装成开机自启的服务，并挂到 Caddy 后面（服务器上已有 Caddy 就加一个站点，Docker 里的也可以；没有就装一个，证书由 Caddy 自动申请）。重复执行即升级，口令和已登录的应用都保留。
 
-  ```bash
-  magi-mcp serve --public-url https://magi.example.com        # 监听 127.0.0.1:7790
-  ```
-  ```
-  # Caddyfile
-  magi.example.com {
-      reverse_proxy 127.0.0.1:7790
-  }
-  ```
-  网关通过隧道连回 MagiHost，Mac 不需要暴露任何端口。在 AI 应用里添加连接器时填 `https://magi.example.com/mcp`，会跳到网关的授权页，输入**接入口令**后同意即可（标准 OAuth，带 PKCE）。口令在第一次启动时生成并打印，保存在 `~/.magi-mcp/passphrase`，也可以用 `--passphrase` / `MAGI_PASSPHRASE` 自己定；连错 5 次锁 15 分钟。删除 `~/.magi-mcp/oauth.json` 可以收回所有已授权的应用。
+装好后菜单 › **AI 接入** › **云端对话（Claude 网页版 / ChatGPT）** 里就有：
+
+1. **复制连接器地址**，粘贴到 Claude 的 设置 › 连接器 › 添加自定义连接器（ChatGPT 是 设置 › 应用与连接器，需要先打开开发者模式）。
+2. 它会打开网关的登录页，回菜单点 **复制登录口令** 粘贴进去并同意（标准 OAuth，带 PKCE；口令连错 5 次锁 15 分钟）。
+
+网关通过隧道连回 MagiHost，Mac 不需要暴露任何端口。想收回：在菜单里撤销“云端网关”这个接入，所有云端对话立刻失效；只想让已登录的应用重新登录，删除服务器上的 `/var/lib/magi-mcp/oauth.json` 并重启 `magi-mcp` 服务。不想用脚本也可以自己来：`magi-mcp serve --public-url https://<域名>`（默认监听 `127.0.0.1:7790`），前面放任意带 HTTPS 的反向代理。
 
 **AI 能做什么：** `list_devices`、`screenshot`，逐步操作的 `click` / `long_press` / `drag` / `scroll` / `type_text` / `press_key` / `device_button`（每一步都返回操作后的截图，坐标就是截图里的像素），以及把整件事交给主机 Agent 的 `run_task` / `get_task` / `answer_task` / `stop_task`（用的是 MagiHost 里填的 Claude API Key；Agent 需要确认时，问题会回到对话里由你决定）。AI 正在操作某台设备时，App 首页会显示它在被 Agent 使用；主机 Agent 正在跑任务的设备不接受外部 AI 的操作。
 
