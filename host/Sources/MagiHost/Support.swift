@@ -15,15 +15,21 @@ enum Log {
         let f = DateFormatter(); f.dateFormat = "HH:mm:ss.SSS"; return f
     }()
 
+    /// Kept open: logging used to reopen the file for every line. Touched on `queue` only.
+    private static var handle: FileHandle?
+
     static func info(_ msg: String) {
-        let line = "\(formatter.string(from: Date())) \(msg)\n"
+        let data = Data("\(formatter.string(from: Date())) \(msg)\n".utf8)
         queue.async {
-            FileHandle.standardError.write(line.data(using: .utf8)!)
-            if let h = try? FileHandle(forWritingTo: url) {
-                h.seekToEndOfFile(); h.write(line.data(using: .utf8)!); try? h.close()
-            } else {
-                try? line.data(using: .utf8)!.write(to: url)
+            FileHandle.standardError.write(data)
+            if handle == nil {
+                if !FileManager.default.fileExists(atPath: url.path) {
+                    FileManager.default.createFile(atPath: url.path, contents: nil)
+                }
+                handle = try? FileHandle(forWritingTo: url)
+                _ = try? handle?.seekToEnd()
             }
+            do { try handle?.write(contentsOf: data) } catch { handle = nil }
         }
     }
 }
@@ -82,15 +88,18 @@ enum Proc {
         p.standardOutput = pipe
         p.standardError = FileHandle.nullDevice
         do { try p.run() } catch { return (-1, "") }
-        let deadline = Date().addingTimeInterval(timeout)
         var data = Data()
         let reader = DispatchQueue(label: "proc.read")
         let done = DispatchSemaphore(value: 0)
         reader.async { data = pipe.fileHandleForReading.readDataToEndOfFile(); done.signal() }
-        while p.isRunning && Date() < deadline { usleep(50_000) }
-        if p.isRunning { p.terminate() }
-        _ = done.wait(timeout: .now() + 2)
-        return (p.isRunning ? -1 : p.terminationStatus, String(decoding: data, as: UTF8.self))
+        // The pipe closes when the command exits, so this returns the moment it is done.
+        if done.wait(timeout: .now() + timeout) == .timedOut {
+            p.terminate()
+            _ = done.wait(timeout: .now() + 2)
+            return (-1, String(decoding: data, as: UTF8.self))
+        }
+        p.waitUntilExit()
+        return (p.terminationStatus, String(decoding: data, as: UTF8.self))
     }
 
     static func which(_ name: String) -> String? {

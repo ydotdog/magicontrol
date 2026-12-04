@@ -15,6 +15,9 @@ final class WDAClient {
         http = URLSession(configuration: cfg)
     }
 
+    // Probing creates short-lived clients; a URLSession lives (with its connections) until invalidated.
+    deinit { http.finishTasksAndInvalidate() }
+
     struct WDAError: Error, CustomStringConvertible { let description: String }
 
     @discardableResult
@@ -98,12 +101,27 @@ final class WDAClient {
 
     // MARK: gestures (points)
 
+    // Taps go through the same event-synthesis path as swipes. `/wda/tap` uses XCTest's own tap,
+    // which waits for the app before and after and is noticeably slower in busy apps.
     func tap(_ p: CGPoint) async throws {
-        try await sessionCall("POST", "/wda/tap", ["x": p.x, "y": p.y])
+        try await press(p, holdMs: 40)
     }
 
     func touchAndHold(_ p: CGPoint, duration: Double) async throws {
-        try await sessionCall("POST", "/wda/touchAndHold", ["x": p.x, "y": p.y, "duration": duration])
+        try await press(p, holdMs: Int(max(duration, 0.1) * 1000))
+    }
+
+    private func press(_ p: CGPoint, holdMs: Int) async throws {
+        try await sessionCall("POST", "/actions", ["actions": [[
+            "type": "pointer", "id": "finger1",
+            "parameters": ["pointerType": "touch"],
+            "actions": [
+                ["type": "pointerMove", "duration": 0, "x": p.x, "y": p.y],
+                ["type": "pointerDown", "button": 0],
+                ["type": "pause", "duration": holdMs],
+                ["type": "pointerUp", "button": 0],
+            ] as [[String: Any]],
+        ]]], timeout: 30)
     }
 
     func swipe(from a: CGPoint, to b: CGPoint, durationMs: Int, holdMs: Int = 0) async throws {
@@ -124,8 +142,15 @@ final class WDAClient {
     func type(_ text: String) async throws {
         // Typing has to find the keyboard, which needs a deeper snapshot.
         _ = try? await sessionCall("POST", "/appium/settings", ["settings": ["snapshotMaxDepth": 50]])
-        defer { Task { _ = try? await self.sessionCall("POST", "/appium/settings", ["settings": ["snapshotMaxDepth": 1]]) } }
-        try await sessionCall("POST", "/wda/keys", ["value": [text], "frequency": 60], timeout: 60)
+        // Restore before returning: inputs run one at a time, so the next tap must not race this
+        // reset and end up waiting on a deep snapshot.
+        let result: Result<Void, Error>
+        do {
+            try await sessionCall("POST", "/wda/keys", ["value": [text], "frequency": 60], timeout: 60)
+            result = .success(())
+        } catch { result = .failure(error) }
+        _ = try? await sessionCall("POST", "/appium/settings", ["settings": ["snapshotMaxDepth": 1]])
+        try result.get()
     }
 
     /// Full-resolution PNG of the screen.
@@ -155,6 +180,7 @@ final class MJPEGReader: NSObject, URLSessionDataDelegate {
     private var session: URLSession?
     private var task: URLSessionDataTask?
     private var buffer = Data()
+    private var expected = 0   // size of the part being received, when the server announces it
     private let onFrame: (Data) -> Void
     private let onEnd: (Error?) -> Void
     private let queue = OperationQueue()
@@ -186,14 +212,20 @@ final class MJPEGReader: NSObject, URLSessionDataDelegate {
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
         // URLSession splits multipart/x-mixed-replace itself and calls this once per part.
         flushRawJPEG()
+        expected = response.expectedContentLength > 0 ? Int(response.expectedContentLength) : 0
         completionHandler(.allow)
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         buffer.append(data)
         if buffer.starts(with: [0xFF, 0xD8]) {
-            // Part bodies delivered without part headers: a complete JPEG ends with EOI.
-            if buffer.count > 4, buffer[buffer.endIndex - 2] == 0xFF, buffer[buffer.endIndex - 1] == 0xD9 { flushRawJPEG() }
+            // Hand a frame on the moment its last byte is in, not when the next one starts.
+            if expected > 0 {
+                if buffer.count >= expected { flushRawJPEG() }
+            } else if buffer.count > 4, buffer[buffer.endIndex - 2] == 0xFF, buffer[buffer.endIndex - 1] == 0xD9 {
+                // No announced length: a complete JPEG ends with EOI.
+                flushRawJPEG()
+            }
         } else {
             parse()
         }
@@ -203,6 +235,7 @@ final class MJPEGReader: NSObject, URLSessionDataDelegate {
     private func flushRawJPEG() {
         if buffer.starts(with: [0xFF, 0xD8]), buffer.count > 4 { onFrame(buffer) }
         buffer = Data()
+        expected = 0
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
