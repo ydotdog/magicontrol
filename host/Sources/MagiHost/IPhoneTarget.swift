@@ -1,4 +1,6 @@
 import Foundation
+import CoreImage
+import CoreVideo
 
 struct DeviceRecord: Equatable {
     var udid: String
@@ -33,8 +35,14 @@ final class IPhoneTarget: Target {
     private var wda: WDAClient?
     private var mjpegBase: URL?
     private var reader: MJPEGReader?
-    private var demand: StreamDemand = .none
-    private var quality: StreamQuality = .balanced
+    private var request = StreamRequest()
+    private var demand: StreamDemand { request.demand }
+    private lazy var pipeline: PhoneStream = {
+        let p = PhoneStream(id: id, name: record.name)
+        // The picture changed shape (rotation): the logical size the taps are scaled by changed too.
+        p.onDimensions = { [weak self] in hubQueue.async { self?.refreshSize() } }
+        return p
+    }()
     private var retryDelay: TimeInterval = 5
     private var stopped = false
     private var launching = false
@@ -123,8 +131,20 @@ final class IPhoneTarget: Target {
 
     private var portBase: Int { 18200 + index * 10 }
 
-    private func currentTunnelIP() -> String? {
-        IPhoneManager.listDevices().first { $0.udid == record.udid }?.tunnelIP
+    /// `devicectl` takes a second or more: run it off the async executor's threads.
+    private func currentTunnelIP() async -> String? {
+        let udid = record.udid
+        return await withCheckedContinuation { cont in
+            DispatchQueue.global(qos: .userInitiated).async {
+                cont.resume(returning: IPhoneManager.listDevices().first { $0.udid == udid }?.tunnelIP)
+            }
+        }
+    }
+
+    private func onHub(_ body: @escaping () -> Void) async {
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            hubQueue.async { body(); cont.resume() }
+        }
     }
 
     private func probeExisting() async -> URL? {
@@ -132,12 +152,12 @@ final class IPhoneTarget: Target {
             let url = hostURL(ip, 8100)
             if await WDAClient(base: url).status() { return url }
         }
-        if let t = currentTunnelIP() {
+        if let t = await currentTunnelIP() {
             let url = hostURL(t, 8100)
             if await WDAClient(base: url).status() { return url }
         }
         if record.transport == "wired" {
-            startProxy()
+            await onHub { self.startProxy() }
             let url = URL(string: "http://127.0.0.1:\(portBase)")!
             for _ in 0..<3 {
                 if await WDAClient(base: url).status() { return url }
@@ -243,13 +263,16 @@ final class IPhoneTarget: Target {
             if let host = u.host { WDABuild.lastKnownIP[record.udid] = host }
         }
         if record.transport == "wired" {
-            hubQueue.sync { self.startProxy() }
+            await onHub { self.startProxy() }
             candidates.append(URL(string: "http://127.0.0.1:\(portBase)")!)
         }
         var attempt = 0
+        var tunnel: String?
         for _ in 0..<10 {
             var round = candidates
-            if let t = currentTunnelIP() { round.append(hostURL(t, 8100)) }
+            // Looking the tunnel up is slow; the direct addresses usually answer first.
+            if attempt % 3 == 1 { tunnel = await currentTunnelIP() }
+            if let tunnel { round.append(hostURL(tunnel, 8100)) }
             if attempt == 0 || attempt == 9 { Log.info("[\(record.name)] probing \(round.map(\.absoluteString))") }
             attempt += 1
             for c in round where await WDAClient(base: c).status() {
@@ -357,48 +380,89 @@ final class IPhoneTarget: Target {
         launching = false
         proxy?.terminate(); proxy = nil
         wda = nil
-        launching = false
     }
 
     // MARK: streaming
 
-    func setDemand(_ d: StreamDemand, quality q: StreamQuality) {
+    func setDemand(_ r: StreamRequest) {
         let wasLive = demand == .live
-        demand = d
-        quality = q
+        request = r
         applyStream()
-        if d == .live && !wasLive { autoUnlockAt = .distantPast; autoUnlockIfNeeded() }
+        if r.demand == .live && !wasLive { autoUnlockAt = .distantPast; autoUnlockIfNeeded() }
     }
 
+    func requestKeyframe() { pipeline.requestKeyframe() }
+    func reportCongestion() { pipeline.reportCongestion() }
+
+    private var applyingStream = false
+    private var applyStreamAgain = false
+    private var mjpegFailures = 0
+
+    /// The phone's own JPEG stream is huge (tens of Mbit/s at any setting, it re-encodes at high
+    /// quality whatever we ask). For live viewing we take it at full resolution with the cheapest
+    /// setting and compress it properly on the Mac; thumbnails are passed through small and slow.
     private func applyStream() {
         guard let client = wda, sessionReady else { return }
-        if demand == .none { teardownStream(); return }
-        let (fps, scale, jq): (Int, Int, Int)
-        switch (demand, quality) {
-        case (.live, .low): (fps, scale, jq) = (20, 35, 35)
-        case (.live, .balanced): (fps, scale, jq) = (30, 50, 50)
-        case (.live, .high): (fps, scale, jq) = (30, 75, 70)
-        default: (fps, scale, jq) = (2, 25, 40)
+        if demand == .none {
+            teardownStream()
+            return
         }
-        let isLive = demand == .live
+        // One settings change at a time, and always ending on the latest request.
+        if applyingStream { applyStreamAgain = true; return }
+        applyingStream = true
+        let r = request
+        var mode = PhoneStream.Mode()
+        let (fps, scale, jq): (Int, Int, Int)
+        if r.demand == .live {
+            mode.live = true
+            mode.jpegLive = r.jpegLive || !r.video
+            let bitrate: Int
+            switch r.quality {
+            case .low: (fps, scale, jq) = (60, 100, 12); bitrate = 3_000_000; mode.jpegScale = 0.35; mode.jpegQuality = 0.4
+            case .balanced: (fps, scale, jq) = (60, 100, 25); bitrate = 6_000_000; mode.jpegScale = 0.5; mode.jpegQuality = 0.5
+            case .high: (fps, scale, jq) = (60, 100, 25); bitrate = 10_000_000; mode.jpegScale = 0.75; mode.jpegQuality = 0.6
+            }
+            if r.video {
+                mode.video = VideoEncoder.Settings(hevc: r.hevc, fps: 30, maxBitrate: r.hevc ? bitrate * 3 / 4 : bitrate)
+            }
+        } else {
+            (fps, scale, jq) = (2, 25, 40)
+        }
+        // Leaving live: stop transcoding before the small frames arrive. Entering it: only start
+        // once the phone has switched, so the encoder isn't set up for thumbnail-sized frames first.
+        if !mode.live { pipeline.setMode(mode) }
         Task {
             await client.setStreamSettings(fps: fps, scale: scale, quality: jq)
             hubQueue.async {
-                self.currentLive = isLive
-                if self.reader == nil { self.startReader() }
+                self.applyingStream = false
+                if mode.live { self.pipeline.setMode(mode) }
+                if self.reader == nil, self.wda != nil, self.demand != .none { self.startReader() }
+                if self.applyStreamAgain { self.applyStreamAgain = false; self.applyStream() }
             }
         }
     }
 
-    private var currentLive = false
-    private var mjpegFailures = 0
+    private func refreshSize() {
+        guard let client = wda, sessionReady else { return }
+        Task {
+            guard let s = try? await client.windowSize() else { return }
+            hubQueue.async { if s != self.size { self.size = s; Hub.shared.targetChanged() } }
+        }
+    }
 
     private func startReader() {
         guard let base = mjpegBase else { return }
+        var seen = false
         let r = MJPEGReader(onFrame: { [weak self] jpeg in
             guard let self else { return }
-            hubQueue.async { self.lastFrameAt = Date(); if self.mjpegFailures != 0 { self.mjpegFailures = 0 } }
-            Hub.shared.publish(Frame(targetId: self.id, jpeg: jpeg, live: self.currentLive))
+            self.pipeline.push(jpeg)
+            // Bookkeeping only needs to hear about the stream now and then, not per frame.
+            let now = Date()
+            if !seen || now.timeIntervalSince(self.frameNoted) > 0.5 {
+                seen = true
+                self.frameNoted = now
+                hubQueue.async { self.lastFrameAt = now; self.mjpegFailures = 0 }
+            }
         }, onEnd: { [weak self] err in
             hubQueue.async {
                 guard let self else { return }
@@ -409,7 +473,7 @@ final class IPhoneTarget: Target {
                     if self.mjpegFailures <= 3 || self.mjpegFailures % 20 == 0 {
                         Log.info("[\(self.record.name)] mjpeg ended (\(err?.localizedDescription ?? "eof")), retry #\(self.mjpegFailures) in \(Int(delay))s")
                     }
-                    hubQueue.asyncAfter(deadline: .now() + delay) { if self.reader == nil, self.demand != .none { self.startReader() } }
+                    hubQueue.asyncAfter(deadline: .now() + delay) { if self.reader == nil, self.demand != .none, self.wda != nil { self.startReader() } }
                 }
             }
         })
@@ -417,10 +481,14 @@ final class IPhoneTarget: Target {
         r.start(base)
     }
 
+    /// Touched only by the MJPEG reader's serial queue.
+    private var frameNoted = Date.distantPast
+
     private func teardownStream() {
         let r = reader
         reader = nil
         r?.stop()
+        pipeline.setMode(PhoneStream.Mode())
     }
 
     // MARK: input
@@ -604,6 +672,145 @@ final class IPhoneTarget: Target {
             hubQueue.asyncAfter(deadline: .now() + 1) { self.wakeThenLaunch() }
         default: break
         }
+    }
+}
+
+/// Turns one phone's MJPEG stream into what its viewers asked for: hardware video for live viewers,
+/// small JPEGs for thumbnails and older apps. Only the newest frame is ever worked on — if the Mac
+/// falls behind, frames are skipped rather than queued.
+final class PhoneStream {
+    struct Mode: Equatable {
+        var live = false
+        var video: VideoEncoder.Settings?
+        /// Someone needs full-rate JPEG (an app without video support).
+        var jpegLive = false
+        var jpegScale: CGFloat = 0.5
+        var jpegQuality: CGFloat = 0.5
+    }
+
+    private let id: String
+    private let name: String
+    private let lock = NSLock()
+    private var mode = Mode()
+    private var slot: Data?
+    private var busy = false
+    private var encoder: VideoEncoder?
+    private var videoFailed = false
+    private let queue = DispatchQueue(label: "iphone.stream", qos: .userInteractive)
+
+    // `queue` only
+    private let decoder = JPEGDecoder()
+    private lazy var ciContext = CIContext(options: [.cacheIntermediates: false])
+    private var lastPoster = Date.distantPast
+    private var dims = (0, 0)
+
+    var onDimensions: (() -> Void)?
+
+    init(id: String, name: String) {
+        self.id = id
+        self.name = name
+    }
+
+    func setMode(_ m: Mode) {
+        lock.lock(); defer { lock.unlock() }
+        mode = m
+        if let v = m.video, !videoFailed {
+            if let e = encoder { e.update(v) } else {
+                let id = self.id
+                encoder = VideoEncoder(name: name, settings: v) { f in
+                    Hub.shared.publish(Frame(targetId: id, data: f.payload, live: true, kind: .video(key: f.key, hevc: f.hevc)))
+                }
+            }
+            encoder?.requestKeyframe()
+        } else if let e = encoder {
+            e.invalidate()
+            encoder = nil
+        }
+    }
+
+    func requestKeyframe() {
+        lock.lock(); let e = encoder; lock.unlock()
+        e?.requestKeyframe()
+    }
+
+    func reportCongestion() {
+        lock.lock(); let e = encoder; lock.unlock()
+        e?.reportCongestion()
+    }
+
+    /// A complete JPEG from the phone. Returns immediately.
+    func push(_ jpeg: Data) {
+        lock.lock()
+        slot = jpeg
+        let start = !busy
+        if start { busy = true }
+        lock.unlock()
+        if start { queue.async { self.drain() } }
+    }
+
+    private func drain() {
+        while true {
+            lock.lock()
+            guard let jpeg = slot else { busy = false; lock.unlock(); return }
+            slot = nil
+            let m = mode
+            let enc = encoder
+            lock.unlock()
+            process(jpeg, m, enc)
+        }
+    }
+
+    private func process(_ jpeg: Data, _ m: Mode, _ enc: VideoEncoder?) {
+        guard m.live else {
+            Hub.shared.publish(Frame(targetId: id, data: jpeg, live: false))
+            return
+        }
+        guard let pb = decoder.decode(jpeg) else {
+            // Can't decode here: hand it on as it is rather than show nothing.
+            Hub.shared.publish(Frame(targetId: id, data: jpeg, live: true))
+            return
+        }
+        let d = (CVPixelBufferGetWidth(pb), CVPixelBufferGetHeight(pb))
+        if d != dims {
+            if dims != (0, 0) { onDimensions?() }
+            dims = d
+        }
+        var videoOK = false
+        if let enc {
+            videoOK = enc.encode(pb)
+            if !videoOK { videoBroke() }
+        }
+        if m.jpegLive || !videoOK {
+            if let data = jpegData(pb, scale: m.jpegScale, quality: m.jpegQuality) {
+                Hub.shared.publish(Frame(targetId: id, data: data, live: true))
+            }
+        } else if Date().timeIntervalSince(lastPoster) >= 1 {
+            // Keeps the device list's thumbnail and the "first picture" for new viewers current.
+            lastPoster = Date()
+            if let data = jpegData(pb, scale: min(1, 480 / CGFloat(d.0)), quality: 0.45) {
+                Hub.shared.publish(Frame(targetId: id, data: data, live: false))
+            }
+        }
+    }
+
+    private func videoBroke() {
+        lock.lock()
+        let first = !videoFailed
+        videoFailed = true
+        let e = encoder
+        encoder = nil
+        lock.unlock()
+        e?.invalidate()
+        if first { Log.info("[\(name)] video encoder unavailable, falling back to JPEG") }
+    }
+
+    private func jpegData(_ pb: CVPixelBuffer, scale: CGFloat, quality: CGFloat) -> Data? {
+        var image = CIImage(cvPixelBuffer: pb)
+        if scale < 0.99 { image = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale)) }
+        let opts: [CIImageRepresentationOption: Any] = [
+            CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): quality
+        ]
+        return ciContext.jpegRepresentation(of: image, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!, options: opts)
     }
 }
 

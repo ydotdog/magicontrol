@@ -27,9 +27,27 @@ struct TargetInfo: Codable, Equatable {
 }
 
 struct Frame {
+    enum Kind: Equatable {
+        case jpeg
+        /// Hardware-encoded video (see `EncodedVideo` for the payload layout).
+        case video(key: Bool, hevc: Bool)
+    }
     let targetId: String
-    let jpeg: Data
+    let data: Data
     let live: Bool
+    var kind: Kind = .jpeg
+}
+
+/// What all viewers of a target need from it, combined.
+struct StreamRequest: Equatable {
+    var demand: StreamDemand = .none
+    var quality: StreamQuality = .balanced
+    /// At least one live viewer can take hardware video.
+    var video = false
+    /// Every video viewer can decode HEVC.
+    var hevc = false
+    /// At least one live viewer needs full-rate JPEG (an older app).
+    var jpegLive = false
 }
 
 /// Something the phone can look at and control.
@@ -37,7 +55,11 @@ protocol Target: AnyObject {
     var id: String { get }
     var info: TargetInfo { get }
     /// Called on hubQueue whenever the aggregated demand for this target changes.
-    func setDemand(_ demand: StreamDemand, quality: StreamQuality)
+    func setDemand(_ request: StreamRequest)
+    /// A viewer needs a fresh key frame (it just joined, or dropped frames). Called on hubQueue.
+    func requestKeyframe()
+    /// A viewer cannot keep up with the video bitrate. Called on hubQueue.
+    func reportCongestion()
     /// Called on hubQueue. `event` is the decoded JSON body of an input message.
     func handleInput(_ event: [String: Any])
     func control(_ action: String)
@@ -52,7 +74,7 @@ final class Hub {
     private var order: [String] = []
     private var sessions: [ObjectIdentifier: ClientSession] = [:]
     private var lastFrames: [String: Frame] = [:]
-    private var demands: [String: (StreamDemand, StreamQuality)] = [:]
+    private var demands: [String: StreamRequest] = [:]
 
     var onChange: (() -> Void)?
 
@@ -100,7 +122,7 @@ final class Hub {
     /// Targets call this from any queue.
     func publish(_ frame: Frame) {
         hubQueue.async {
-            self.lastFrames[frame.targetId] = frame
+            if frame.kind == .jpeg { self.lastFrames[frame.targetId] = frame }
             for s in self.sessions.values { s.offer(frame) }
         }
     }
@@ -127,20 +149,28 @@ final class Hub {
 
     func recomputeDemand(for id: String) {
         guard let t = targets[id] else { return }
-        var demand = StreamDemand.none
-        var quality = StreamQuality.balanced
+        var r = StreamRequest()
+        var videoViewers = 0, hevcViewers = 0
         for s in sessions.values {
-            if let sub = s.subscriptions[id], sub.demand > demand {
-                demand = sub.demand
-                quality = sub.quality
+            guard let sub = s.subscriptions[id] else { continue }
+            if sub.demand > r.demand {
+                r.demand = sub.demand
+                r.quality = sub.quality
+            }
+            guard sub.demand == .live else { continue }
+            if s.supportsVideo {
+                videoViewers += 1
+                if s.supportsHEVC { hevcViewers += 1 }
+            } else {
+                r.jpegLive = true
             }
         }
-        let prev = demands[id]
-        if prev?.0 != demand || prev?.1 != quality {
-            demands[id] = (demand, quality)
-            Log.info("demand \(id) -> \(demand) \(quality.rawValue)")
-            t.setDemand(demand, quality: quality)
-            PowerManager.shared.update(liveViewers: demands.values.contains { $0.0 == .live })
-        }
+        r.video = videoViewers > 0
+        r.hevc = videoViewers > 0 && hevcViewers == videoViewers
+        guard demands[id] != r else { return }
+        demands[id] = r
+        Log.info("demand \(id) -> \(r.demand) \(r.quality.rawValue)\(r.video ? (r.hevc ? " hevc" : " h264") : "")\(r.jpegLive ? " +jpeg" : "")")
+        t.setDemand(r)
+        PowerManager.shared.update(liveViewers: demands.values.contains { $0.demand == .live })
     }
 }
