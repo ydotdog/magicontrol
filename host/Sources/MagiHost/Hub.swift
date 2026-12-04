@@ -24,6 +24,7 @@ struct TargetInfo: Codable, Equatable {
     var connection: String      // "local" | "wired" | "wifi"
     var productType: String? = nil   // e.g. "iPhone18,4" — lets a phone recognise itself in the list
     var lanIP: String? = nil         // last LAN address WDA reported for this device
+    var hint: String? = nil          // works, but the person should fix something (shown in the app)
 }
 
 struct Frame {

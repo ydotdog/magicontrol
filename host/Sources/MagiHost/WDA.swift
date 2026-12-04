@@ -46,8 +46,8 @@ final class WDAClient {
         return ip
     }
 
-    func status() async -> Bool {
-        (try? await request("GET", "/status", timeout: 3)) != nil
+    func status(timeout: TimeInterval = 3) async -> Bool {
+        (try? await request("GET", "/status", timeout: timeout)) != nil
     }
 
     func ensureSession() async throws -> String {

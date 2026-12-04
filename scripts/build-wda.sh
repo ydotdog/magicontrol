@@ -56,4 +56,18 @@ find "$APP" -depth \( -name "*.dylib" -o -name "*.framework" -o -name "*.xctest"
 done
 codesign --force --sign "$IDENTITY" --timestamp=none --entitlements "$ENT" "$APP"
 codesign --verify --deep --strict "$APP" && echo "Signed $APP"
+
+# A second copy that MagiHost starts directly on the phone (no xcodebuild, so it keeps running when
+# the cable is pulled or the host restarts). It must not carry its own copies of the test
+# frameworks: started this way, the runner uses the ones on the phone.
+ALONE="$OUT/Build/Products/Standalone/WebDriverAgentRunner-Runner.app"
+rm -rf "$OUT/Build/Products/Standalone"
+mkdir -p "$OUT/Build/Products/Standalone"
+cp -R "$APP" "$ALONE"
+rm -rf "$ALONE/Frameworks"
+find "$ALONE" -depth \( -name "*.dylib" -o -name "*.framework" -o -name "*.xctest" \) -print0 | while IFS= read -r -d '' item; do
+  codesign --force --sign "$IDENTITY" --timestamp=none --preserve-metadata=identifier "$item" >/dev/null
+done
+codesign --force --sign "$IDENTITY" --timestamp=none --entitlements "$ENT" "$ALONE"
+codesign --verify --deep --strict "$ALONE" && echo "Signed $ALONE"
 ls "$OUT/Build/Products/"*.xctestrun

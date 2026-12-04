@@ -53,6 +53,8 @@ final class IPhoneTarget: Target {
     private var stopped = false
     private var launching = false
     private var forceRelaunch = false
+    /// Something the person should fix on the phone although control works right now.
+    private var hint: String?
     private var sizeTimer: DispatchSourceTimer?
     private struct PendingInput { let kind: String; let at: Date; let work: (WDAClient) async throws -> Void }
     private var inputQueue: [PendingInput] = []
@@ -82,7 +84,7 @@ final class IPhoneTarget: Target {
         TargetInfo(id: id, kind: "iphone", name: record.name, model: record.model,
                    status: status, detail: detail, width: size.width, height: size.height,
                    connection: record.transport == "wired" ? "wired" : "wifi",
-                   productType: record.productType, lanIP: WDABuild.lastKnownIP[record.udid])
+                   productType: record.productType, lanIP: WDABuild.lastKnownIP[record.udid], hint: hint)
     }
 
     private func set(_ s: String, _ d: String) {
@@ -106,27 +108,34 @@ final class IPhoneTarget: Target {
                 }
             }
         }
-        if !r.reachable && wda == nil && runner == nil && enabled {
-            set("offline", "Mac 连不上这台 iPhone：请点亮并解锁它。插着线的话，在 iPhone 上点“允许/信任”这台电脑")
-        }
         if becameReachable && enabled && runner == nil && wda == nil { retryDelay = 5; launch() }
         Hub.shared.targetChanged()
     }
 
     // MARK: lifecycle
 
-    func launch() {
-        guard enabled, !launching, runner == nil else { return }
+    /// Every start/stop bumps this; a launch that is still working when a newer one (or a stop)
+    /// came along drops out instead of fighting it.
+    private var launchSeq = 0
+    /// Asking the Mac's device service to reconnect to the phone (slow; at most one at a time).
+    private var waking = false
+    private static let unreachableText = "WDA 没在运行，Mac 也连不上这台 iPhone。请点亮并解锁它一次，主机会自动接上"
+
+    /// `quiet`: an automatic retry — keep whatever the status says instead of flashing "connecting".
+    func launch(quiet: Bool = false) {
+        guard enabled, !launching, runner == nil, wda == nil || forceRelaunch else { return }
         guard let xctestrun = WDABuild.findXctestrun() else {
             set("error", "未找到 WDA 构建，请运行 scripts/build-wda.sh")
             return
         }
         launching = true
         stopped = false
+        launchSeq += 1
+        let seq = launchSeq
         let reachable = record.reachable
         let force = forceRelaunch
         forceRelaunch = false
-        if reachable { set("starting", "正在启动 WDA…") }
+        if !quiet || status == "disabled" { set("starting", "正在连接这台 iPhone…") }
 
         Task {
             // WDA usually is still running on the phone — over Wi-Fi even when the Mac's own device
@@ -136,47 +145,84 @@ final class IPhoneTarget: Target {
                 // let it start again until someone unlocks the phone by hand.
                 let locked = force ? await WDAClient(base: url).isLocked() : false
                 if !force || locked || !reachable {
-                    hubQueue.async { self.launching = false; self.connect(url) }
+                    await self.onHub { if seq == self.launchSeq { self.launching = false; self.connect(url) } }
                     return
                 }
             }
             guard reachable else {
                 await self.onHub {
+                    guard seq == self.launchSeq else { return }
                     self.launching = false
-                    self.set("offline", "WDA 没在运行，Mac 也连不上这台 iPhone：请点亮并解锁它一次")
+                    if self.waking {
+                        self.set("starting", "正在重新连接这台 iPhone…")
+                    } else {
+                        self.set("offline", Self.unreachableText)
+                    }
                     self.scheduleRelaunch()
                 }
                 return
             }
-            await self.launchStandalone(fallback: xctestrun)
+            await self.launchStandalone(seq: seq, fallback: xctestrun)
         }
     }
 
-    /// Starts the runner app directly on the phone. Falls back to xcodebuild when the runner is not
-    /// installed yet or does not come up.
-    private func launchStandalone(fallback xctestrun: String) async {
-        guard let bundle = WDABuild.runnerBundleID(xctestrun: xctestrun) else {
-            await onHub { self.spawnRunner(xctestrun) }
+    private func devicectl(_ args: [String], timeout: TimeInterval) async -> (code: Int32, out: String) {
+        await withCheckedContinuation { cont in
+            DispatchQueue.global(qos: .userInitiated).async {
+                cont.resume(returning: Proc.run("/usr/bin/xcrun", ["devicectl"] + args, timeout: timeout, mergeErrors: true))
+            }
+        }
+    }
+
+    /// Starts the runner app directly on the phone. Falls back to xcodebuild when there is no
+    /// standalone build, or it does not come up on this phone.
+    private func launchStandalone(seq: Int, fallback xctestrun: String) async {
+        let udid = record.udid, name = record.name
+        func fallBack(_ why: String) async {
+            Log.info("[\(name)] \(why) — starting WDA through xcodebuild")
+            await onHub {
+                guard seq == self.launchSeq else { return }
+                self.set("starting", "正在启动 WDA（约 20 秒）…")
+                self.spawnRunner(xctestrun)
+            }
+        }
+        guard let app = WDABuild.standaloneApp(xctestrun: xctestrun), let bundle = WDABuild.bundleID(of: app) else {
+            await fallBack("no standalone WDA build (run scripts/build-wda.sh once)")
             return
         }
-        let udid = record.udid, name = record.name
-        let result: (code: Int32, out: String) = await withCheckedContinuation { cont in
-            DispatchQueue.global(qos: .userInitiated).async {
-                cont.resume(returning: Proc.run("/usr/bin/xcrun", ["devicectl", "device", "process", "launch", "--device", udid,
-                                                                  "--terminate-existing", bundle], timeout: 40, mergeErrors: true))
-            }
+        let stamp = WDABuild.stamp(of: app)
+        if WDABuild.standaloneFailed[udid] == stamp {
+            await fallBack("standalone WDA did not work on this phone before")
+            return
         }
+        await onHub { if seq == self.launchSeq { self.set("starting", "正在启动 WDA（约 10 秒）…") } }
+        let started = Date()
+        if WDABuild.standaloneInstalled[udid] != stamp {
+            let r = await devicectl(["device", "install", "app", "--device", udid, app.path], timeout: 90)
+            guard seq == launchSeq else { return }
+            if r.code != 0 {
+                Log.info("[\(name)] installing standalone WDA failed (\(r.code)): \(r.out.suffix(300).replacingOccurrences(of: "\n", with: " "))")
+                await fallBack("standalone WDA could not be installed")
+                return
+            }
+            WDABuild.standaloneInstalled[udid] = stamp
+        }
+        let result = await devicectl(["device", "process", "launch", "--device", udid, "--terminate-existing", bundle], timeout: 40)
+        guard seq == launchSeq else { return }
         if result.code == 0 {
-            Log.info("[\(name)] WDA launched on the phone (standalone)")
-            for _ in 0..<12 {
+            let deadline = Date().addingTimeInterval(12)
+            while Date() < deadline {
                 if let url = await probeExisting() {
-                    await onHub { self.launching = false; self.connect(url) }
+                    Log.info("[\(name)] standalone WDA is up after \(String(format: "%.1f", Date().timeIntervalSince(started))) s")
+                    await onHub { if seq == self.launchSeq { self.launching = false; self.connect(url) } }
                     return
                 }
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard seq == launchSeq else { return }
+                try? await Task.sleep(nanoseconds: 700_000_000)
             }
-            Log.info("[\(name)] standalone WDA did not answer, falling back to xcodebuild")
-            await onHub { self.spawnRunner(xctestrun) }
+            // Remember, so the next start does not waste this wait again.
+            WDABuild.standaloneFailed[udid] = stamp
+            await fallBack("standalone WDA launched but never answered")
             return
         }
         let out = result.out
@@ -185,27 +231,24 @@ final class IPhoneTarget: Target {
         if lower.contains("locked") {
             // iOS will not start any app on a locked phone. Keep looking; start it once it is unlocked.
             await onHub {
+                guard seq == self.launchSeq else { return }
                 self.launching = false
-                self.set("starting", "WDA 没在运行，iOS 不允许在锁屏时启动它：请解锁这台 iPhone 一次（之后可以远程解锁）")
+                self.set("starting", "WDA 没在运行，而 iOS 不允许在锁屏时启动它。请解锁这台 iPhone 一次，主机会自动接上")
                 self.scheduleRelaunch()
             }
-        } else if lower.contains("not installed") || lower.contains("was not found") || lower.contains("no such") || lower.contains("invalid bundle") {
-            await onHub { self.spawnRunner(xctestrun) }
         } else {
-            await onHub {
-                self.launching = false
-                self.set("offline", "Mac 连不上这台 iPhone：请点亮并解锁它。插着线的话，在 iPhone 上点“允许/信任”这台电脑")
-                self.scheduleRelaunch()
-            }
+            WDABuild.standaloneInstalled[udid] = nil
+            await fallBack("standalone WDA could not be launched")
         }
     }
 
     private func scheduleRelaunch() {
         let delay = retryDelay
-        retryDelay = min(retryDelay * 2, 30)
+        retryDelay = min(retryDelay * 2, 20)
+        let seq = launchSeq
         hubQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
-            guard let self, self.enabled, !self.stopped, self.runner == nil, self.wda == nil else { return }
-            self.launch()
+            guard let self, seq == self.launchSeq, self.enabled, !self.stopped, self.runner == nil, self.wda == nil else { return }
+            self.launch(quiet: true)
         }
     }
 
@@ -244,28 +287,32 @@ final class IPhoneTarget: Target {
         }
     }
 
-    private func probeExisting() async -> URL? {
-        if let ip = WDABuild.lastKnownIP[record.udid] {
-            let url = hostURL(ip, 8100)
-            if await WDAClient(base: url).status() { return url }
-        }
-        if let t = await currentTunnelIP() {
-            let url = hostURL(t, 8100)
-            if await WDAClient(base: url).status() { return url }
-        }
+    /// Every address WDA might answer on, best first: Wi-Fi (survives the cable being pulled),
+    /// the cable, then the Mac's device tunnel.
+    private func endpoints() async -> [URL] {
+        var list: [URL] = []
+        if let ip = WDABuild.lastKnownIP[record.udid] { list.append(hostURL(ip, 8100)) }
         if record.transport == "wired" {
             await onHub { self.startProxy() }
-            let url = URL(string: "http://127.0.0.1:\(portBase)")!
-            for _ in 0..<3 {
-                if await WDAClient(base: url).status() { return url }
-                try? await Task.sleep(nanoseconds: 300_000_000)
+            list.append(URL(string: "http://127.0.0.1:\(portBase)")!)
+        }
+        if let t = record.tunnelIP { list.append(hostURL(t, 8100)) }
+        return list
+    }
+
+    /// Asks all addresses at once (a dead one costs 2 s, not 2 s each) and returns the best that answers.
+    private func probeExisting() async -> URL? {
+        let list = await endpoints()
+        guard !list.isEmpty else { return nil }
+        let alive = await withTaskGroup(of: (Int, Bool).self) { group -> [Int] in
+            for (i, url) in list.enumerated() {
+                group.addTask { (i, await WDAClient(base: url).status(timeout: 2)) }
             }
+            var ok: [Int] = []
+            for await (i, up) in group where up { ok.append(i) }
+            return ok
         }
-        if let ip = WDABuild.lastKnownIP[record.udid] {
-            let url = hostURL(ip, 8100)
-            if await WDAClient(base: url).status() { return url }
-        }
-        return nil
+        return alive.min().map { list[$0] }
     }
 
     private func startProxy() {
@@ -353,30 +400,20 @@ final class IPhoneTarget: Target {
     }
 
     private func pickEndpoint(_ urlString: String) async {
-        // LAN address first: it survives the cable/Wi-Fi tunnel flapping that kept dropping control.
-        var candidates: [URL] = []
-        if let u = URL(string: urlString) {
-            candidates.append(u)
-            if let host = u.host { WDABuild.lastKnownIP[record.udid] = host }
-        }
-        if record.transport == "wired" {
-            await onHub { self.startProxy() }
-            candidates.append(URL(string: "http://127.0.0.1:\(portBase)")!)
-        }
-        var attempt = 0
-        var tunnel: String?
-        for _ in 0..<10 {
-            var round = candidates
-            // Looking the tunnel up is slow; the direct addresses usually answer first.
-            if attempt % 3 == 1 { tunnel = await currentTunnelIP() }
-            if let tunnel { round.append(hostURL(tunnel, 8100)) }
-            if attempt == 0 || attempt == 9 { Log.info("[\(record.name)] probing \(round.map(\.absoluteString))") }
-            attempt += 1
-            for c in round where await WDAClient(base: c).status() {
-                hubQueue.async { self.connect(c) }
+        // Wi-Fi address first: it survives the cable / device tunnel flapping.
+        let reported = URL(string: urlString)
+        if let host = reported?.host, !host.contains(":") { WDABuild.lastKnownIP[record.udid] = host }
+        let seq = launchSeq
+        for attempt in 0..<12 {
+            var found = await probeExisting()
+            if found == nil, let reported, await WDAClient(base: reported).status(timeout: 2) { found = reported }
+            if let found {
+                await onHub { if seq == self.launchSeq, self.runner != nil { self.connect(found) } }
                 return
             }
-            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            guard seq == launchSeq else { return }
+            if attempt == 0 { Log.info("[\(record.name)] WDA reported \(urlString) but does not answer yet") }
+            try? await Task.sleep(nanoseconds: 700_000_000)
         }
         set("error", "WDA 已启动但连不上（Mac 和 iPhone 需在同一网络，或插上数据线）")
     }
@@ -394,9 +431,19 @@ final class IPhoneTarget: Target {
                 _ = try await client.ensureSession()
                 let s = try await client.windowSize()
                 // Remember the phone's Wi-Fi address: that is how it is found without a cable.
-                if let ip = await client.deviceIP() { WDABuild.lastKnownIP[self.record.udid] = ip }
+                var lanBlocked = false
+                if let ip = await client.deviceIP() {
+                    WDABuild.lastKnownIP[self.record.udid] = ip
+                    // Reached through the cable / device tunnel only: check that Wi-Fi works too,
+                    // otherwise control is lost the moment the cable is pulled.
+                    if url.host != ip { lanBlocked = !(await WDAClient(base: hostURL(ip, 8100)).status(timeout: 2)) }
+                }
+                let newHint = lanBlocked ? "这台 iPhone 拦住了 Wi-Fi 直连，拔线或锁屏久了可能连不上。请在它的 设置 › 隐私与安全性 › 本地网络 里打开 WebDriverAgentRunner" : nil
+                if lanBlocked { Log.info("[\(self.record.name)] WDA answers on \(url.host ?? "?") but not on its Wi-Fi address (Local Network permission?)") }
                 hubQueue.async {
+                    guard self.wda === client else { return }   // stopped or replaced meanwhile
                     self.size = s
+                    self.hint = newHint
                     self.sessionReady = true
                     self.set("idle", self.linkLabel)
                     self.applyStream()
@@ -404,15 +451,21 @@ final class IPhoneTarget: Target {
                     self.autoUnlockIfNeeded()
                 }
             } catch {
-                set("error", "WDA 会话失败：\(error)")
-                hubQueue.asyncAfter(deadline: .now() + 5) { self.connectRetry() }
+                Log.info("[\(self.record.name)] WDA session failed on \(url.absoluteString): \(error)")
+                hubQueue.async {
+                    guard self.wda === client else { return }
+                    if self.runner != nil {
+                        self.set("starting", "WDA 还没准备好，正在重试…")
+                        hubQueue.asyncAfter(deadline: .now() + 3) { if self.wda === client { self.connect(url) } }
+                    } else {
+                        // Look for it again from scratch (another address, or start it again).
+                        self.wda = nil
+                        self.set("starting", "WDA 没有回应，正在重试…")
+                        self.scheduleRelaunch()
+                    }
+                }
             }
         }
-    }
-
-    private func connectRetry() {
-        guard enabled, let base = wda?.base else { return }
-        connect(base)
     }
 
     private func startSizeTimer() {
@@ -472,6 +525,8 @@ final class IPhoneTarget: Target {
 
     func shutdown() {
         stopped = true
+        launchSeq += 1
+        hint = nil
         inputQueue.removeAll()
         sessionReady = false
         Hub.shared.dropFrame(id)
@@ -737,17 +792,25 @@ final class IPhoneTarget: Target {
     /// you open the Devices window) before giving up with "offline".
     private func wakeThenLaunch() {
         guard !record.reachable else { launch(); return }
-        set("starting", "正在重新连接这台 iPhone…")
-        let udid = record.udid
-        DispatchQueue.global(qos: .userInitiated).async {
-            _ = Proc.run("/usr/bin/xcrun", ["devicectl", "device", "info", "details", "--device", udid], timeout: 25)
-            let fresh = IPhoneManager.listDevices().first { $0.udid == udid }
-            hubQueue.async {
-                if let fresh { self.update(record: fresh) }
-                self.launch()
-                IPhoneManager.shared.rescan()
+        // WDA may well be answering over Wi-Fi although the Mac's own device link is down: look
+        // for it right away, and ask the Mac to reconnect to the phone alongside.
+        if !waking {
+            waking = true
+            let udid = record.udid
+            DispatchQueue.global(qos: .userInitiated).async {
+                _ = Proc.run("/usr/bin/xcrun", ["devicectl", "device", "info", "details", "--device", udid], timeout: 20)
+                let fresh = IPhoneManager.listDevices().first { $0.udid == udid }
+                hubQueue.async {
+                    self.waking = false
+                    if let fresh { self.update(record: fresh) }   // starts WDA if the phone is back
+                    if !self.record.reachable, self.enabled, self.wda == nil, self.runner == nil, !self.launching {
+                        self.set("offline", Self.unreachableText)
+                    }
+                    IPhoneManager.shared.rescan()
+                }
             }
         }
+        launch()
     }
 
     func control(_ action: String) {
@@ -764,12 +827,20 @@ final class IPhoneTarget: Target {
             shutdown()
             set("disabled", "已暂停（点开可启动）")
         case "restart":
-            Log.info("[\(record.name)] user restart (reachable=\(record.reachable))")
-            shutdown()
+            Log.info("[\(record.name)] user restart (reachable=\(record.reachable), connected=\(wda != nil), launching=\(launching))")
             enabled = true
-            forceRelaunch = true
-            retryDelay = 3
-            hubQueue.asyncAfter(deadline: .now() + 1) { self.wakeThenLaunch() }
+            if wda == nil && runner == nil {
+                // Nothing is running, so this is "try again": tapping it repeatedly must not start
+                // over each time (that only made it slower).
+                guard !launching else { return }
+                retryDelay = 3
+                wakeThenLaunch()
+            } else if !launching {
+                shutdown()
+                forceRelaunch = true
+                retryDelay = 3
+                hubQueue.asyncAfter(deadline: .now() + 0.3) { self.wakeThenLaunch() }
+            }
         default: break
         }
     }
@@ -929,11 +1000,32 @@ enum WDABuild {
 
     static var buildDir: URL { HostConfig.dir.appendingPathComponent("wda") }
 
-    /// Bundle identifier of the built runner app (what `devicectl` launches on the phone).
-    static func runnerBundleID(xctestrun: String) -> String? {
-        let products = URL(fileURLWithPath: xctestrun).deletingLastPathComponent()
-        let plist = products.appendingPathComponent("Debug-iphoneos/WebDriverAgentRunner-Runner.app/Info.plist")
-        return NSDictionary(contentsOf: plist)?["CFBundleIdentifier"] as? String
+    /// The runner packaged to run without xcodebuild (scripts/build-wda.sh makes it): same app,
+    /// minus the bundled test frameworks, so the phone's own ones are used.
+    static func standaloneApp(xctestrun: String) -> URL? {
+        let app = URL(fileURLWithPath: xctestrun).deletingLastPathComponent()
+            .appendingPathComponent("Standalone/WebDriverAgentRunner-Runner.app")
+        return FileManager.default.fileExists(atPath: app.path) ? app : nil
+    }
+
+    static func bundleID(of app: URL) -> String? {
+        NSDictionary(contentsOf: app.appendingPathComponent("Info.plist"))?["CFBundleIdentifier"] as? String
+    }
+
+    /// Identifies one build of the standalone app (so a rebuilt one gets installed and tried again).
+    static func stamp(of app: URL) -> String {
+        let date = (try? FileManager.default.attributesOfItem(atPath: app.path)[.modificationDate]) as? Date
+        return String(Int(date?.timeIntervalSince1970 ?? 0))
+    }
+
+    private static func dict(_ key: String) -> [String: String] { UserDefaults.standard.dictionary(forKey: key) as? [String: String] ?? [:] }
+    static var standaloneInstalled: [String: String] {
+        get { dict("standaloneInstalled") }
+        set { UserDefaults.standard.set(newValue, forKey: "standaloneInstalled") }
+    }
+    static var standaloneFailed: [String: String] {
+        get { dict("standaloneFailed") }
+        set { UserDefaults.standard.set(newValue, forKey: "standaloneFailed") }
     }
 
     static func findXctestrun() -> String? {
