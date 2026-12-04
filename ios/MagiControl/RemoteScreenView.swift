@@ -282,7 +282,7 @@ final class RemoteScreenUIView: UIView, UIScrollViewDelegate, UIGestureRecognize
 
     /// Remote points per on-screen point (for relative motion).
     private var remoteScale: CGFloat {
-        let w = content.frame.width
+        let w = content.bounds.width
         return w > 0 ? CGFloat(target.width) / w : 1
     }
 

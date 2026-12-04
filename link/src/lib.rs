@@ -136,6 +136,12 @@ struct Tunnel {
     task: tokio::task::JoinHandle<()>,
 }
 
+impl Drop for Tunnel {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 static CLIENT: OnceLock<Endpoint> = OnceLock::new();
 
 /// Tell the client endpoint the network changed (Wi-Fi ⇄ cellular, app back from background) so
@@ -149,12 +155,16 @@ pub extern "C" fn ml_network_change() {
 }
 
 fn client_ep() -> Result<Endpoint, String> {
-    static EP: &OnceLock<Endpoint> = &CLIENT;
-    if let Some(ep) = EP.get() {
+    if let Some(ep) = CLIENT.get() {
+        return Ok(ep.clone());
+    }
+    static INIT: Mutex<()> = Mutex::new(());
+    let _g = INIT.lock().unwrap();
+    if let Some(ep) = CLIENT.get() {
         return Ok(ep.clone());
     }
     let ep = rt().block_on(Endpoint::bind(presets::N0)).map_err(|e| format!("{e:#}"))?;
-    Ok(EP.get_or_init(|| ep).clone())
+    Ok(CLIENT.get_or_init(|| ep).clone())
 }
 
 fn tunnels() -> &'static Mutex<HashMap<String, Arc<Tunnel>>> {
@@ -193,11 +203,24 @@ pub extern "C" fn ml_client_open(remote_id: *const c_char, err: *mut c_char, cap
             return -1;
         }
     };
-    let existing = tunnels().lock().unwrap().get(&id_s).cloned();
-    let t = match existing {
-        Some(t) if !t.task.is_finished() => t,
-        _ => {
-            let listener = match rt().block_on(TcpListener::bind(("127.0.0.1", 0))) {
+    let t = {
+        let mut map = tunnels().lock().unwrap();
+        if let Some(t) = map.get(&id_s).filter(|t| !t.task.is_finished()).cloned() {
+            t
+        } else {
+            let std_l = match std::net::TcpListener::bind(("127.0.0.1", 0)) {
+                Ok(l) => l,
+                Err(e) => {
+                    write_c(&e.to_string(), err, cap);
+                    return -1;
+                }
+            };
+            if let Err(e) = std_l.set_nonblocking(true) {
+                write_c(&e.to_string(), err, cap);
+                return -1;
+            }
+            let _guard = rt().enter();
+            let listener = match TcpListener::from_std(std_l) {
                 Ok(l) => l,
                 Err(e) => {
                     write_c(&e.to_string(), err, cap);
@@ -208,7 +231,6 @@ pub extern "C" fn ml_client_open(remote_id: *const c_char, err: *mut c_char, cap
             let t = Arc::new_cyclic(|weak: &Weak<Tunnel>| {
                 let weak = weak.clone();
                 let ep = ep.clone();
-                let _guard = rt().enter();
                 let task = tokio::spawn(async move {
                     while let Ok((tcp, _)) = listener.accept().await {
                         let Some(t) = weak.upgrade() else { return };
@@ -223,7 +245,7 @@ pub extern "C" fn ml_client_open(remote_id: *const c_char, err: *mut c_char, cap
                 });
                 Tunnel { port, conn: tokio::sync::Mutex::new(None), task }
             });
-            tunnels().lock().unwrap().insert(id_s.clone(), t.clone());
+            map.insert(id_s.clone(), t.clone());
             t
         }
     };

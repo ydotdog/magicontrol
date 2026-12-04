@@ -196,7 +196,10 @@ final class AgentRun {
         guard info.status == "idle" else { giveUp("「\(info.name)」现在不可用（\(info.detail)）。"); return }
         stopped = false
         Log.info("[agent \(id.prefix(6))] start on \(info.name) with \(model)")
-        defer { Hub.shared.targetChanged() }
+        defer {
+            Hub.shared.recomputeDemand(for: targetId)
+            Hub.shared.targetChanged()
+        }
         task = Task { [self] in
             // A conversation stays on the model it began with: its reasoning can't be handed to another one.
             if self.model.isEmpty { self.model = model }
@@ -222,6 +225,7 @@ final class AgentRun {
                     Log.info("[agent \(self.id.prefix(6))] \(status)\(note.isEmpty ? "" : ": \(note)")")
                     self.emit("done", ["status": status, "text": note])
                     Agents.next(on: self.targetId)
+                    Hub.shared.recomputeDemand(for: self.targetId)
                 }
                 break
             }

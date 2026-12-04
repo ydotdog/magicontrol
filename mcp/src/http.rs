@@ -101,7 +101,11 @@ pub async fn serve(host: Host, listen: &str, public: Option<String>, data: &Path
                 .expose_headers([header::WWW_AUTHENTICATE]),
         );
     }
-    let listener = tokio::net::TcpListener::bind(listen).await.map_err(|e| format!("Cannot listen on {listen}: {e}"))?;
+    let addresses: Vec<_> = tokio::net::lookup_host(listen).await.map_err(|e| e.to_string())?.collect();
+    if !gateway && addresses.iter().any(|addr| !addr.ip().is_loopback()) {
+        return Err("Local mode requires a loopback listener. Configure --public-url for a gateway.".into());
+    }
+    let listener = tokio::net::TcpListener::bind(addresses.as_slice()).await.map_err(|e| format!("Cannot listen on {listen}: {e}"))?;
     match &public {
         Some(u) => eprintln!("magi-mcp: gateway on http://{listen}, to be reached as {u}/mcp"),
         None => eprintln!("magi-mcp: MCP at http://{listen}/mcp (this computer only)"),

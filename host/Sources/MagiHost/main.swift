@@ -23,7 +23,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             Log.info("server failed: \(error)")
             alert("无法监听端口 \(config.port)：\(error.localizedDescription)")
         }
-        RemoteLink.start(port: config.port)
+        RemoteLink.start(port: config.port) { [weak self] in
+            if let self, let w = self.pairWindow, w.isVisible { self.renderPairing(in: w) }
+        }
         Hub.shared.add(MacTarget())
         WDABuild.killOrphans()
         IPhoneManager.shared.start()
@@ -294,12 +296,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc func showPairing() {
-        let url = Self.pairingURL(config)
-        Log.info("pairing url: \(url)")
         let w = pairWindow ?? NSWindow(contentRect: NSRect(x: 0, y: 0, width: 360, height: 470),
                                        styleMask: [.titled, .closable], backing: .buffered, defer: false)
         w.title = "配对 MagiControl"
         w.isReleasedWhenClosed = false
+        renderPairing(in: w)
+        w.center()
+        pairWindow = w
+        NSApp.activate(ignoringOtherApps: true)
+        w.makeKeyAndOrderFront(nil)
+    }
+
+    private func renderPairing(in w: NSWindow) {
+        guard RemoteLink.id != nil else {
+            let status = RemoteLink.error.map { "安全连接启动失败：\($0)" } ?? "正在准备安全配对二维码…"
+            w.contentView = NSTextField(wrappingLabelWithString: status)
+            return
+        }
+        let url = Self.pairingURL(config)
         let v = NSStackView()
         v.orientation = .vertical
         v.alignment = .centerX
@@ -318,10 +332,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let copy = NSButton(title: "复制配对链接", target: self, action: #selector(copyLink))
         [title, img, hint, copy].forEach { v.addArrangedSubview($0) }
         w.contentView = v
-        w.center()
-        pairWindow = w
-        NSApp.activate(ignoringOtherApps: true)
-        w.makeKeyAndOrderFront(nil)
     }
 
     @objc private func copyLink() {

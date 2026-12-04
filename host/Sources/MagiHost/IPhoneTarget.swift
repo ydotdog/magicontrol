@@ -541,10 +541,10 @@ final class IPhoneTarget: Target {
     // MARK: streaming
 
     func setDemand(_ r: StreamRequest) {
-        let wasLive = demand == .live
+        let couldUnlock = request.mayAutoUnlock
         request = r
         applyStream()
-        if r.demand == .live && !wasLive { autoUnlockAt = .distantPast; autoUnlockIfNeeded() }
+        if r.mayAutoUnlock && !couldUnlock { autoUnlockAt = .distantPast; autoUnlockIfNeeded() }
     }
 
     func requestKeyframe() { pipeline.requestKeyframe() }
@@ -688,24 +688,26 @@ final class IPhoneTarget: Target {
     /// Wake → reveal the passcode pad → type. The pad itself is invisible in the stream (iOS blanks
     /// secure UI from screen capture), so it's done in one go. Returns whether the phone is unlocked.
     private func runUnlock(_ c: WDAClient, _ code: String) async -> Bool {
-        guard await c.isLocked() else { return true }
+        guard let initiallyLocked = await c.lockState() else { return false }
+        guard initiallyLocked else { return true }
         _ = try? await c.unlock()
         try? await Task.sleep(nanoseconds: 900_000_000)
-        if await c.isLocked() {
-            let w = size.width, h = size.height
-            // Swipe up from the bottom edge to reveal the passcode pad (Face ID iPhones).
-            _ = try? await c.swipe(from: CGPoint(x: w / 2, y: h - 2), to: CGPoint(x: w / 2, y: h * 0.4), durationMs: 250)
-            try? await Task.sleep(nanoseconds: 700_000_000)
-        }
+        guard let stillLocked = await c.lockState() else { return false }
+        guard stillLocked else { return true }
+        let w = size.width, h = size.height
+        _ = try? await c.swipe(from: CGPoint(x: w / 2, y: h - 2), to: CGPoint(x: w / 2, y: h * 0.4), durationMs: 250)
+        try? await Task.sleep(nanoseconds: 700_000_000)
+        guard let locked = await c.lockState() else { return false }
+        guard locked else { return true }
         try? await c.type(code)
         try? await Task.sleep(nanoseconds: 1_200_000_000)
-        return !(await c.isLocked())
+        return await c.lockState() == false
     }
 
     /// Someone is looking at this phone and it locked itself: unlock it with the passcode saved on
     /// this Mac, so nobody has to type it again.
     private func autoUnlockIfNeeded() {
-        guard demand == .live, sessionReady, !autoUnlockBroken, !inputBusy,
+        guard request.mayAutoUnlock, demand == .live, sessionReady, !autoUnlockBroken, !inputBusy,
               Date().timeIntervalSince(autoUnlockAt) > 15,
               let code = PasscodeStore.load(record.udid) else { return }
         autoUnlockAt = Date()

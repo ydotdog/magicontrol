@@ -402,10 +402,8 @@ extension AppStore {
     /// only one phone of this model is listed.
     func isSelf(_ t: RemoteTarget) -> Bool {
         guard !t.info.isMac else { return false }
-        if let ip = t.info.lanIP, let mine = connection(for: t)?.peerIP {
-            if ip == mine { return true }
-        }
         guard let pt = t.info.productType, pt == DeviceIdentity.productType else { return false }
+        if let ip = t.info.lanIP, ip == DeviceIdentity.wifiAddress { return true }
         return allTargets.filter { $0.info.productType == pt }.count == 1
     }
 }

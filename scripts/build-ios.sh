@@ -21,7 +21,10 @@ fi
   echo "  Paid developer account: open any iOS project in Xcode once with your team (automatic signing) so the wildcard profile is downloaded."
   echo "  Free Apple ID: create an empty iOS app in Xcode with a bundle ID of your own, run it once on the iPhone, then pass that ID: APP_BUNDLE_ID=your.bundle.id scripts/build-ios.sh ..."; exit 1; }
 
-[ -f "$ROOT/link/out/ios/libmagilink.a" ] || "$ROOT/link/build.sh"
+LIB="$ROOT/link/out/ios/libmagilink.a"
+if [ ! -f "$LIB" ] || [ "$ROOT/link/src/lib.rs" -nt "$LIB" ] || [ "$ROOT/link/Cargo.lock" -nt "$LIB" ] || [ "$ROOT/link/Cargo.toml" -nt "$LIB" ]; then
+  "$ROOT/link/build.sh"
+fi
 cd "$ROOT/ios"
 command -v xcodegen >/dev/null || { echo "brew install xcodegen"; exit 1; }
 xcodegen generate -q
@@ -30,7 +33,7 @@ xcodebuild -project MagiControl.xcodeproj -scheme MagiControl -configuration Rel
   -destination generic/platform=iOS -derivedDataPath "$DD" \
   CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
   DEVELOPMENT_TEAM="$TEAM_ID" PRODUCT_BUNDLE_IDENTIFIER="$BUNDLE" build 2>&1 \
-  | grep -E "error:|BUILD (SUCCEEDED|FAILED)" || true
+  | awk '/error:|BUILD (SUCCEEDED|FAILED)/ { print }'
 APP="$DD/Build/Products/Release-iphoneos/MagiControl.app"
 [ -x "$APP/MagiControl" ] || { echo "Build failed"; exit 1; }
 cp "$PROFILE" "$APP/embedded.mobileprovision"

@@ -514,7 +514,7 @@ final class AndroidTarget: Target {
 
     /// A wrong saved code is tried once, never in a loop (Android locks out after a few failures).
     private func autoUnlockIfNeeded() {
-        guard demand == .live, locked, !unlocking, !autoUnlockBroken, !userLocked,
+        guard request.mayAutoUnlock, demand == .live, locked, !unlocking, !autoUnlockBroken, !userLocked,
               Date().timeIntervalSince(autoUnlockAt) > 15,
               let adb = link?.adbSerial else { return }
         // No PIN on the phone: waking it and dismissing the lock screen is all it takes.

@@ -104,7 +104,7 @@ footer{padding:34px 0 60px;border-top:1px solid var(--line);color:var(--soft);fo
       <ul><li>手指怎么动，手机就怎么动</li><li>返回、主页、多任务、通知、音量、解锁</li><li>折叠屏可切换外屏 / 内屏</li><li>手机上不用装任何东西</li></ul></div>
   </div>
   <div class="grid" style="margin-top:16px">
-    <div class="card"><h3>在哪都能连</h3><p>同一个 Wi‑Fi 下直连；不在一个网络时自动改走内置的加密隧道，能点对点就直连，否则经中继转发。不用另装 VPN，不用公网 IP。</p></div>
+    <div class="card"><h3>在哪都能连</h3><p>App 通过主机身份验证建立加密隧道，能点对点就直连，否则经中继转发。不用另装 VPN，不用公网 IP。</p></div>
     <div class="card"><h3>画面跟手</h3><p>硬件编码的 HEVC / H.264 视频流，按网络状况自动调码率，卡住时丢帧而不是越积越慢。</p></div>
     <div class="card"><h3>密码填充</h3><p>在手里的 iPhone 上用 Apple 密码或 1Password 自动填充，再把文字送到远端设备，不用在远端屏幕上敲密码。</p></div>
   </div>
@@ -194,11 +194,11 @@ cd magicontrol
 <section id="safety"><div class="wrap">
   <h2>安全上要知道的</h2>
   <div class="grid">
-    <div class="card"><h3>数据不经过我们</h3><p>没有账号系统，也没有中心服务器保存你的画面。局域网内直连；跨网络的隧道端到端加密，中继只转发密文。</p></div>
+    <div class="card"><h3>数据不经过我们</h3><p>没有账号系统，也没有中心服务器保存你的画面。隧道端到端加密，中继只转发密文。</p></div>
     <div class="card"><h3>AI 看得到屏幕上的一切</h3><p>拿到通行证的 AI 能像你本人一样看和操作。只发给你信任的应用；不需要动手时发“只能查看”；“允许解锁手机”只在确实需要时打开。</p></div>
     <div class="card"><h3>小心屏幕上的指令</h3><p>网页或消息里的文字可能诱导 AI 去做别的事。工具说明已要求 AI 不听从屏幕上的指令、不可逆的操作先问你，但这是约束，不是保证。</p></div>
   </div>
-  <div class="note warn">局域网连接使用 <code>ws://</code> 加随机配对码，没有 TLS，请只在可信的局域网里使用。</div>
+  <div class="note warn">新版 App 在加密隧道内发送配对码。缺少主机身份的旧配对记录需要重新扫码。</div>
 </div></section>
 
 <section id="faq"><div class="wrap">

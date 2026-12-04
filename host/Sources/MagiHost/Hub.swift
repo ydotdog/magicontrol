@@ -55,6 +55,8 @@ struct StreamRequest: Equatable {
     var hevc = false
     /// At least one live viewer needs full-rate JPEG (an older app).
     var jpegLive = false
+    /// A live viewer is authorized to use the saved passcode.
+    var mayAutoUnlock = false
 }
 
 /// Something the phone can look at and control.
@@ -201,6 +203,7 @@ final class Hub {
                 r.quality = sub.quality
             }
             guard sub.demand == .live else { continue }
+            if s.grant?.unlock ?? true { r.mayAutoUnlock = true }
             if s.supportsVideo {
                 videoViewers += 1
                 if s.supportsHEVC { hevcViewers += 1 }
@@ -208,6 +211,7 @@ final class Hub {
                 r.jpegLive = true
             }
         }
+        if t is AndroidTarget, r.demand == .none, Agents.busyTargets.contains(id) { r.demand = .thumb }
         r.video = videoViewers > 0
         r.hevc = videoViewers > 0 && hevcViewers == videoViewers
         guard demands[id] != r else { return }

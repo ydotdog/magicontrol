@@ -158,13 +158,8 @@ final class HostConnection: ObservableObject {
     @Published private(set) var targets: [TargetInfo] = []
     @Published private(set) var thumbs: [String: UIImage] = [:]
     @Published private(set) var rttMs: Int?
-    /// This phone's address as the host sees it.
-    @Published private(set) var peerIP: String?
-    /// How we reach the Mac right now: "局域网", "远程 · 直连" or "远程 · 中继".
+    /// The authenticated tunnel may be direct or relayed.
     @Published private(set) var route: String?
-    private var viaTunnel = false
-
-    var onHostUpdated: ((SavedHost) -> Void)?
 
     private var task: URLSessionWebSocketTask?
     private let session: URLSession
@@ -237,106 +232,53 @@ final class HostConnection: ObservableObject {
         rttMs = nil   // a number from the dead link would look like a live measurement
     }
 
-    private var orderedAddresses: [String] {
-        var a = host.addresses
-        if let good = host.lastGoodAddress, let i = a.firstIndex(of: good) { a.remove(at: i); a.insert(good, at: 0) }
-        return a
-    }
-
-    /// A finished handshake with the host, not yet adopted as the connection.
     private struct Probe {
         let task: URLSessionWebSocketTask
-        let address: String
-        let remote: Bool
-        var you: String?
-        var node: String?
         var denied: String?
     }
 
     private func attempt() {
         teardown()
+        guard let node = host.nodeId, !node.isEmpty else {
+            state = .failed("这条旧配对记录缺少主机身份。请在 Mac 上重新打开配对二维码并扫码。")
+            return
+        }
         state = .connecting
         let gen = generation
-        let addrs = orderedAddresses
-        let node = host.nodeId
-        let port = host.port
         Task { @MainActor in
-            // The remote tunnel is prepared while the local addresses are tried, all of them at
-            // once: away from home nobody waits for one dead address after another.
-            let remote: Task<Int, Error>? = node.map { id in Task { try await RemoteTunnel.open(id) } }
-            var found = await self.race(addrs, port: port, timeout: node == nil ? 4 : 2.5)
             var why = ""
-            if found == nil, let remote {
-                do {
-                    let tunnelPort = try await remote.value
-                    if gen == self.generation, self.wantConnected {
-                        found = await self.probe("127.0.0.1", port: tunnelPort, remote: true, timeout: 10)
-                    }
-                } catch {
-                    why = error.localizedDescription
+            do {
+                let port = try await RemoteTunnel.open(node)
+                guard gen == generation, wantConnected else { return }
+                if let result = await probe(port: port) {
+                    guard gen == generation, wantConnected else { result.task.cancel(); return }
+                    adopt(result, gen: gen)
+                    return
                 }
-            }
-            guard gen == self.generation, self.wantConnected else { found?.task.cancel(); return }
-            if let found {
-                self.adopt(found, gen: gen)
-                return
-            }
-            if node == nil {
-                self.state = .failed("连不上 \(self.host.name)。请确认 Mac 上 MagiHost 正在运行、手机和 Mac 在同一网络。连上一次后，以后在任何网络都能远程连接。")
-            } else {
-                self.state = .failed("连不上 \(self.host.name)。请确认 Mac 开着、没有睡眠、MagiHost 在运行，并且能上网。" + (why.isEmpty ? "" : "\n（\(why)）"))
-            }
-            self.scheduleRetry()
+            } catch { why = error.localizedDescription }
+            guard gen == generation, wantConnected else { return }
+            state = .failed("连不上 \(host.name)。请确认 Mac 开着、没有睡眠且 MagiHost 在运行。" + (why.isEmpty ? "" : "\n（\(why)）"))
+            scheduleRetry()
         }
     }
 
-    /// Tries every address at the same time and keeps the first that answers. The address that
-    /// worked last time gets a small head start so it wins when several are good.
-    private func race(_ addrs: [String], port: Int, timeout: Double) async -> Probe? {
-        await withTaskGroup(of: Probe?.self) { group in
-            for (i, addr) in addrs.enumerated() {
-                group.addTask { @MainActor in
-                    if i > 0 { try? await Task.sleep(nanoseconds: 120_000_000) }
-                    if Task.isCancelled { return nil }
-                    return await self.probe(addr, port: port, remote: false, timeout: timeout)
-                }
-            }
-            var winner: Probe?
-            for await result in group {
-                guard let result else { continue }
-                if winner == nil {
-                    winner = result
-                    group.cancelAll()
-                } else {
-                    result.task.cancel()
-                }
-            }
-            return winner
-        }
-    }
-
-    private func hostPart(_ addr: String) -> String {
-        addr.contains(":") && !addr.contains(".") ? "[\(addr)]" : addr
-    }
-
-    private func probe(_ addr: String, port: Int, remote: Bool, timeout: Double) async -> Probe? {
-        guard let url = URL(string: "ws://\(hostPart(addr)):\(port)/") else { return nil }
+    private func probe(port: Int) async -> Probe? {
+        guard let url = URL(string: "ws://127.0.0.1:\(port)/") else { return nil }
         let t = session.webSocketTask(with: url)
         t.maximumMessageSize = 16 * 1024 * 1024
         t.resume()
         // "video": this app can show hardware video, in order of preference.
         let hello: [String: Any] = ["t": "hello", "token": host.token, "client": "ios", "video": ["hevc", "h264"]]
         do {
-            let first = try await withTimeout(seconds: timeout) {
+            let first = try await withTimeout(seconds: 10) {
                 try await t.send(.string(Self.json(hello)))
                 return try await t.receive()
             }
             guard case .string(let s) = first, let obj = Self.parse(s) else { t.cancel(); return nil }
-            var p = Probe(task: t, address: addr, remote: remote)
+            var p = Probe(task: t)
             switch obj["t"] as? String {
             case "welcome":
-                p.you = (obj["you"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-                p.node = (obj["node"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                break
             case "error":
                 p.denied = obj["msg"] as? String ?? "认证失败"
             default:
@@ -359,21 +301,10 @@ final class HostConnection: ObservableObject {
         }
         task = p.task
         router.attach(p.task)
-        if !p.remote { peerIP = p.you }
-        if let n = p.node, n != host.nodeId {
-            // Learned the Mac's remote ID: from now on it's reachable from any network.
-            host.nodeId = n
-            onHostUpdated?(host)
-        }
         state = .connected
         NotificationCenter.default.post(name: .hostConnected, object: self)
         retryDelay = 0.5
-        viaTunnel = p.remote
         updateRoute()
-        if !p.remote, host.lastGoodAddress != p.address {
-            host.lastGoodAddress = p.address
-            onHostUpdated?(host)
-        }
         for (id, s) in subs { sendSub(id, s.mode, s.quality) }
         startPing()
         receiveLoop(p.task, gen: gen)
@@ -436,7 +367,7 @@ final class HostConnection: ObservableObject {
 
     private func updateRoute() {
         let now: String
-        if viaTunnel, let id = host.nodeId {
+        if let id = host.nodeId {
             switch RemoteTunnel.route(id)?.0 {
             case .direct: now = "远程 · 直连"
             case .relay: now = "远程 · 中继"
@@ -604,11 +535,6 @@ final class AppStore: ObservableObject {
 
     private func makeConnection(_ h: SavedHost) {
         let c = HostConnection(host: h)
-        c.onHostUpdated = { [weak self] updated in
-            guard let self, let i = self.hosts.firstIndex(where: { $0.id == updated.id }) else { return }
-            self.hosts[i] = updated
-            self.persist()
-        }
         connections[h.id] = c
         // Re-publish when any connection changes so the grid refreshes.
         cancellables[h.id] = c.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }
@@ -616,7 +542,10 @@ final class AppStore: ObservableObject {
     }
 
     func add(_ h: SavedHost) {
-        if let i = hosts.firstIndex(where: { $0.name == h.name }) {
+        if let i = hosts.firstIndex(where: { existing in
+            if let node = existing.nodeId { return node == h.nodeId }
+            return existing.token == h.token
+        }) {
             var updated = h
             updated.id = hosts[i].id
             hosts[i] = updated
@@ -640,7 +569,9 @@ final class AppStore: ObservableObject {
     }
 
     func handle(url: URL) {
-        if let h = SavedHost.fromPairingURL(url) { add(h) } else { banner = "无法识别的配对链接" }
+        guard let h = SavedHost.fromPairingURL(url) else { banner = "无法识别的配对链接"; return }
+        guard h.nodeId != nil else { banner = "配对链接缺少主机身份，请在 Mac 上重新打开二维码。"; return }
+        add(h)
     }
 
     func reconnectAll() {

@@ -201,6 +201,7 @@ final class ClientSession {
             guard let id = obj["target"] as? String else { return }
             let mode = obj["mode"] as? String ?? "off"
             let demand: StreamDemand = mode == "live" ? .live : mode == "thumb" ? .thumb : .none
+            guard id.utf8.count <= Int(UInt8.max) else { deny(obj, "target", "设备标识过长"); return }
             let quality = StreamQuality(rawValue: obj["quality"] as? String ?? "") ?? .balanced
             pending[id] = nil
             video[id] = nil
@@ -248,14 +249,17 @@ final class ClientSession {
                 return
             }
             guard obj["op"] as? String == "create" else { return }
+            let grantName = name.isEmpty ? "AI" : String(name.prefix(60))
             if obj["replace"] as? Bool == true {
-                for old in Grants.all where old.name == name { Grants.revoke(old.id) }
+                for old in Grants.all where old.name == grantName { Grants.revoke(old.id) }
             }
-            let g = Grants.create(name: name.isEmpty ? "AI" : String(name.prefix(60)), level: obj["level"] as? String ?? "control",
+            let g = Grants.create(name: grantName, level: obj["level"] as? String ?? "control",
                                   unlock: obj["unlock"] as? Bool ?? false)
             sendJSON(["t": "grant", "req": obj["req"] ?? 0, "id": g.id, "link": Grants.link(g, port: HostConfig.load().port)])
         case "shot":
-            guard let id = obj["target"] as? String, let t = Hub.shared.targets[id] else { return }
+            guard let id = obj["target"] as? String, let t = Hub.shared.targets[id] else {
+                deny(obj, "gone", "找不到这台设备"); return
+            }
             let req = obj["req"] ?? 0
             // "max": the client wants a JPEG no larger than this on its long edge (what an AI looks at).
             let longEdge = (obj["max"] as? NSNumber)?.doubleValue
@@ -299,7 +303,7 @@ final class ClientSession {
             return true
         case "agent":
             let task = obj["id"] as? String ?? ""
-            if let owner = Agents.owner(of: task), owner != g.id {
+            if Agents.known(task), Agents.owner(of: task) != g.id {
                 sendJSON(["t": "agent", "id": task, "ev": "gone"])
                 return false
             }
@@ -421,15 +425,9 @@ final class ClientSession {
 
     private func acknowledge(_ id: String, _ seq: UInt32) {
         guard var v = video[id] else { return }
-        let now = Date()
-        var n = 0
-        while n < v.unacked.count, v.unacked[n].seq <= seq {
-            if v.unacked[n].seq == seq {
-                v.ackDelay = v.ackDelay * 0.8 + now.timeIntervalSince(v.unacked[n].at) * 0.2
-            }
-            n += 1
-        }
-        if n > 0 { v.unacked.removeFirst(n) }
+        guard let index = v.unacked.firstIndex(where: { $0.seq == seq }) else { return }
+        v.ackDelay = v.ackDelay * 0.8 + Date().timeIntervalSince(v.unacked[index].at) * 0.2
+        v.unacked.removeFirst(index + 1)
         let caughtUp = !v.flowing && v.unacked.isEmpty
         video[id] = v
         if caughtUp { Hub.shared.targets[id]?.requestKeyframe() }

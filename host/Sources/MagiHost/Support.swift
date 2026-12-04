@@ -24,8 +24,9 @@ enum Log {
             FileHandle.standardError.write(data)
             if handle == nil {
                 if !FileManager.default.fileExists(atPath: url.path) {
-                    FileManager.default.createFile(atPath: url.path, contents: nil)
+                    FileManager.default.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600])
                 }
+                try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
                 handle = try? FileHandle(forWritingTo: url)
                 _ = try? handle?.seekToEnd()
             }

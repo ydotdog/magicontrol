@@ -89,14 +89,15 @@ impl OAuth {
             Some(p) => p,
             None => {
                 let path = data.join("passphrase");
-                match std::fs::read_to_string(&path).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
-                    Some(p) => p,
-                    None => {
+                match std::fs::read_to_string(&path) {
+                    Ok(p) => p.trim().to_string(),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                         let p = random(15);
                         crate::write_private(&path, &p)?;
-                        eprintln!("magi-mcp: sign-in passphrase created: {p}\n          (kept in {}; you type it when an AI asks to connect)", path.display());
+                        eprintln!("magi-mcp: sign-in passphrase created and saved to {} (you type it when an AI asks to connect)", path.display());
                         p
                     }
+                    Err(e) => return Err(format!("Cannot read {}: {e}", path.display())),
                 }
             }
         };
@@ -104,24 +105,33 @@ impl OAuth {
             return Err("The passphrase must be at least 10 characters.".into());
         }
         let file = data.join("oauth.json");
-        let mut store = std::fs::read_to_string(&file).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).unwrap_or(json!({}));
-        if !store["clients"].is_object() {
-            store["clients"] = json!({});
-        }
-        if !store["tokens"].is_array() {
-            store["tokens"] = json!([]);
+        let store: Value = match std::fs::read_to_string(&file) {
+            Ok(s) => serde_json::from_str(&s).map_err(|e| format!("Invalid {}: {e}", file.display()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({"clients": {}, "tokens": []}),
+            Err(e) => return Err(format!("Cannot read {}: {e}", file.display())),
+        };
+        if !store["clients"].is_object() || !store["tokens"].is_array() {
+            return Err(format!("Invalid OAuth store in {}", file.display()));
         }
         Ok(OAuth { public, file, pass, st: Mutex::new(St { store, codes: HashMap::new(), fetched: HashMap::new(), fails: 0, locked_until: 0 }) })
     }
 
-    fn save(&self, st: &mut St) {
+    fn commit(&self, st: &mut St, mut next: Value) -> Result<(), String> {
         let t = now();
-        if let Some(a) = st.store["tokens"].as_array_mut() {
+        if let Some(a) = next["tokens"].as_array_mut() {
             a.retain(|k| k["refresh_exp"].as_u64().unwrap_or(0) > t);
         }
-        if let Err(e) = crate::write_private(&self.file, &serde_json::to_string_pretty(&st.store).unwrap_or_default()) {
+        let body = serde_json::to_string_pretty(&next).map_err(|e| {
+            let msg = format!("cannot serialize {}: {e}", self.file.display());
+            eprintln!("magi-mcp: {msg}");
+            msg
+        })?;
+        crate::write_private(&self.file, &body).map_err(|e| {
             eprintln!("magi-mcp: cannot save {}: {e}", self.file.display());
-        }
+            e
+        })?;
+        st.store = next;
+        Ok(())
     }
 
     /// Is this a token we handed out and that is still good?
@@ -135,14 +145,17 @@ impl OAuth {
         st.store["tokens"].as_array().map(|a| a.iter().any(|k| k["access"] == h.as_str() && k["access_exp"].as_u64().unwrap_or(0) > t)).unwrap_or(false)
     }
 
-    fn issue(&self, st: &mut St, client: &str) -> Value {
+    fn issue(&self, st: &mut St, client: &str, replace_idx: Option<usize>) -> Result<Value, String> {
         let (access, refresh) = (random(32), random(32));
         let t = now();
-        if let Some(a) = st.store["tokens"].as_array_mut() {
-            a.push(json!({"client": client, "access": hash(&access), "access_exp": t + ACCESS_TTL, "refresh": hash(&refresh), "refresh_exp": t + REFRESH_TTL, "created": t}));
+        let mut next = st.store.clone();
+        let a = next["tokens"].as_array_mut().ok_or_else(|| "invalid token store".to_string())?;
+        if let Some(i) = replace_idx {
+            a.remove(i);
         }
-        self.save(st);
-        json!({"access_token": access, "token_type": "Bearer", "expires_in": ACCESS_TTL, "refresh_token": refresh, "scope": "devices"})
+        a.push(json!({"client": client, "access": hash(&access), "access_exp": t + ACCESS_TTL, "refresh": hash(&refresh), "refresh_exp": t + REFRESH_TTL, "created": t}));
+        self.commit(st, next)?;
+        Ok(json!({"access_token": access, "token_type": "Bearer", "expires_in": ACCESS_TTL, "refresh_token": refresh, "scope": "devices"}))
     }
 
     async fn client(&self, id: &str) -> Result<Client, String> {
@@ -411,8 +424,10 @@ async fn token(State(app): State<Arc<App>>, Form(p): Form<HashMap<String, String
             if c.expires <= t || c.client != get("client_id") || c.redirect != get("redirect_uri") || !same(&proof, &c.challenge) {
                 return oauth_error("invalid_grant", "The code does not match this request.");
             }
-            let out = o.issue(&mut st, &c.client);
-            reply(StatusCode::OK, out)
+            match o.issue(&mut st, &c.client, None) {
+                Ok(out) => reply(StatusCode::OK, out),
+                Err(_) => reply(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": "server_error", "error_description": "Failed to save token."})),
+            }
         }
         "refresh_token" => {
             let h = hash(get("refresh_token"));
@@ -424,11 +439,10 @@ async fn token(State(app): State<Arc<App>>, Form(p): Form<HashMap<String, String
             if !get("client_id").is_empty() && get("client_id") != client {
                 return oauth_error("invalid_grant", "The refresh token belongs to another client.");
             }
-            if let Some(a) = st.store["tokens"].as_array_mut() {
-                a.remove(i);
+            match o.issue(&mut st, &client, Some(i)) {
+                Ok(out) => reply(StatusCode::OK, out),
+                Err(_) => reply(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": "server_error", "error_description": "Failed to save token."})),
             }
-            let out = o.issue(&mut st, &client);
-            reply(StatusCode::OK, out)
         }
         _ => oauth_error("unsupported_grant_type", "Use authorization_code or refresh_token."),
     }
@@ -447,19 +461,25 @@ async fn register(State(app): State<Arc<App>>, body: axum::body::Bytes) -> Respo
     let id = format!("c_{}", random(12));
     let t = now();
     let mut st = o.st.lock().unwrap();
+    let mut next = st.store.clone();
     // Anyone can register, so the list is kept short: clients nobody signed in with go first.
-    if st.store["clients"].as_object().map(|m| m.len()).unwrap_or(0) >= MAX_CLIENTS {
-        let used: Vec<String> = st.store["tokens"].as_array().map(|a| a.iter().filter_map(|k| k["client"].as_str().map(String::from)).collect()).unwrap_or_default();
-        if let Some(m) = st.store["clients"].as_object_mut() {
+    if next["clients"].as_object().map(|m| m.len()).unwrap_or(0) >= MAX_CLIENTS {
+        let used: Vec<String> = next["tokens"].as_array().map(|a| a.iter().filter_map(|k| k["client"].as_str().map(String::from)).collect()).unwrap_or_default();
+        if let Some(m) = next["clients"].as_object_mut() {
             let mut idle: Vec<(u64, String)> = m.iter().filter(|(k, _)| !used.contains(k)).map(|(k, v)| (v["created"].as_u64().unwrap_or(0), k.clone())).collect();
+            if idle.is_empty() {
+                return reply(StatusCode::TOO_MANY_REQUESTS, json!({"error": "Client registration limit reached."}));
+            }
             idle.sort();
             for (_, k) in idle.iter().take(MAX_CLIENTS / 2) {
                 m.remove(k);
             }
         }
     }
-    st.store["clients"][&id] = json!({"name": name, "redirect_uris": redirects, "created": t});
-    o.save(&mut st);
+    next["clients"][&id] = json!({"name": name, "redirect_uris": redirects, "created": t});
+    if o.commit(&mut st, next).is_err() {
+        return reply(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": "server_error", "error_description": "Failed to save client."}));
+    }
     reply(
         StatusCode::CREATED,
         json!({
@@ -515,4 +535,44 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/authorize", get(authorize_page).post(authorize))
         .route("/token", post(token))
         .route("/register", post(register))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn existing_invalid_store_is_preserved() {
+        let dir = std::env::temp_dir().join(format!("magi-oauth-test-{}", random(12)));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("oauth.json");
+        for invalid in ["{", "null", r#"{"clients":[],"tokens":[]}"#] {
+            std::fs::write(&path, invalid).unwrap();
+            assert!(OAuth::new("https://example.invalid".into(), &dir, Some("test passphrase".into())).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), invalid);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_rotation_keeps_previous_token_until_a_successful_retry() {
+        let dir = std::env::temp_dir().join(format!("magi-oauth-test-{}", random(12)));
+        let open = || OAuth::new("https://example.invalid".into(), &dir, Some("test passphrase".into())).unwrap();
+        let oauth = open();
+        let mut st = oauth.st.lock().unwrap();
+        oauth.issue(&mut st, "client", None).unwrap();
+        let original = st.store.clone();
+        // A directory at the temporary file path deterministically makes the write fail.
+        let obstacle = oauth.file.with_extension("tmp");
+        std::fs::create_dir(&obstacle).unwrap();
+        assert!(oauth.issue(&mut st, "client", Some(0)).is_err());
+        assert_eq!(st.store, original);
+        assert_eq!(open().st.lock().unwrap().store, original);
+        std::fs::remove_dir(obstacle).unwrap();
+        oauth.issue(&mut st, "client", Some(0)).unwrap();
+        assert_ne!(st.store["tokens"][0]["refresh"], original["tokens"][0]["refresh"]);
+        assert_eq!(st.store["tokens"].as_array().unwrap().len(), 1);
+        assert_eq!(open().st.lock().unwrap().store, st.store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

@@ -394,8 +394,7 @@ struct HostsView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var link = ""
     @State private var name = ""
-    @State private var address = ""
-    @State private var port = "7788"
+    @State private var nodeID = ""
     @State private var token = ""
 
     var body: some View {
@@ -431,16 +430,15 @@ struct HostsView: View {
                 }
                 Section("手动添加") {
                     TextField("名称", text: $name)
-                    TextField("地址（IP 或 xxx.local，多个用逗号）", text: $address)
-                        .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
-                    TextField("端口", text: $port).keyboardType(.numberPad)
+                    TextField("主机身份（配对链接中的 n）", text: $nodeID)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
                     TextField("配对码 token", text: $token).textInputAutocapitalization(.never).autocorrectionDisabled()
                     Button("添加") {
-                        let addrs = address.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-                        store.add(SavedHost(id: UUID(), name: name.isEmpty ? "Mac" : name, addresses: addrs,
-                                            port: Int(port) ?? 7788, token: token, lastGoodAddress: nil, nodeId: nil))
+                        let node = nodeID.trimmingCharacters(in: .whitespacesAndNewlines)
+                        store.add(SavedHost(id: UUID(), name: name.isEmpty ? "Mac" : name, addresses: [],
+                                            port: 7788, token: token, lastGoodAddress: nil, nodeId: node))
                         dismiss()
-                    }.disabled(address.isEmpty || token.isEmpty)
+                    }.disabled(nodeID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || token.isEmpty)
                 }
             }
             .navigationTitle("设备主机")

@@ -2,7 +2,10 @@
 # Build MagiHost.app (menu bar host) and install it to ~/Applications.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-[ -f "$ROOT/link/out/macos/libmagilink.a" ] || "$ROOT/link/build.sh"
+LIB="$ROOT/link/out/macos/libmagilink.a"
+if [ ! -f "$LIB" ] || [ "$ROOT/link/src/lib.rs" -nt "$LIB" ] || [ "$ROOT/link/Cargo.lock" -nt "$LIB" ] || [ "$ROOT/link/Cargo.toml" -nt "$LIB" ]; then
+  "$ROOT/link/build.sh"
+fi
 cd "$ROOT/host"
 # SwiftPM does not notice a rebuilt libmagilink.a, so relink whenever the library is newer.
 [ "$ROOT/link/out/macos/libmagilink.a" -nt .build/release/MagiHost ] && rm -f .build/release/MagiHost
@@ -33,11 +36,12 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>NSBonjourServices</key><array><string>_magicontrol._tcp</string></array>
 </dict></plist>
 PLIST
-IDENTITY="${SIGN_IDENTITY:-$(security find-identity -v -p codesigning | grep -m1 'Apple Development' | sed -E 's/.*"(.*)"/\1/')}"
+IDENTITY="${SIGN_IDENTITY:-$(security find-identity -v -p codesigning | awk '/Apple Development/ && !found { print $2; found=1 }')}"
 if [ -n "$IDENTITY" ]; then
   codesign --force --options runtime --sign "$IDENTITY" "$APP/Contents/MacOS/magi-mcp"
   codesign --force --options runtime --sign "$IDENTITY" "$APP"
 else
+  codesign --force --sign - "$APP/Contents/MacOS/magi-mcp"
   codesign --force --sign - "$APP"
 fi
 DEST="$HOME/Applications/MagiHost.app"

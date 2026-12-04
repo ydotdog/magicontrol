@@ -4,6 +4,22 @@ import Security
 
 /// Who am I? Used to mark this phone in the device list (you can't usefully control yourself).
 enum DeviceIdentity {
+    static var wifiAddress: String? {
+        var head: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&head) == 0, let first = head else { return nil }
+        defer { freeifaddrs(first) }
+        for item in sequence(first: first, next: { $0.pointee.ifa_next }) {
+            let interface = item.pointee
+            guard String(cString: interface.ifa_name) == "en0", let addr = interface.ifa_addr,
+                  Int32(addr.pointee.sa_family) == AF_INET else { continue }
+            var buf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            if getnameinfo(addr, socklen_t(addr.pointee.sa_len), &buf, socklen_t(buf.count), nil, 0, NI_NUMERICHOST) == 0 {
+                return String(cString: buf)
+            }
+        }
+        return nil
+    }
+
     static let productType: String = {
         var u = utsname()
         uname(&u)

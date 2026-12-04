@@ -4,18 +4,25 @@ import MagiLink
 /// Makes this Mac reachable from anywhere by its ID (no account, no VPN). Incoming tunnels are
 /// forwarded to our own WebSocket server, so token auth and the protocol stay exactly the same.
 enum RemoteLink {
-    private(set) static var id: String?
-    private(set) static var error: String?
+    private static let lock = NSLock()
+    private static var hostID: String?
+    static var id: String? { lock.withLock { hostID } }
+    private static var startupError: String?
+    static var error: String? { lock.withLock { startupError } }
 
     static var online: Bool { id != nil && ml_host_online() == 1 }
 
-    static func start(port: UInt16) {
+    static func start(port: UInt16, completion: @escaping () -> Void) {
         DispatchQueue.global(qos: .utility).async {
             let key = loadKey()
             var buf = [CChar](repeating: 0, count: 512)
             let r = key.withUnsafeBytes { ml_host_start($0.bindMemory(to: UInt8.self).baseAddress, port, &buf, buf.count) }
             let s = String(cString: buf)
-            if r == 0 { id = s; Log.info("remote link id \(s)") } else { error = s; Log.info("remote link failed: \(s)") }
+            lock.withLock {
+                if r == 0 { hostID = s } else { startupError = s }
+            }
+            Log.info(r == 0 ? "remote link id \(s)" : "remote link failed: \(s)")
+            DispatchQueue.main.async { completion() }
         }
     }
 
