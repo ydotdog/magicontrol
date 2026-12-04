@@ -11,10 +11,40 @@ struct ControlView: View {
     @State private var showUnlock = false
     @State private var toast: String?
     @State private var shooting = false
+    /// "Retry" was tapped and the host has not reported anything new yet.
+    @State private var retrying = false
+    /// Connected and ready, but the picture has not arrived for a while.
+    @State private var pictureLate = false
+    @State private var showHint = false
 
     private var info: TargetInfo {
         connection.targets.first { $0.id == remote.info.id } ?? remote.info
     }
+    private var linkUp: Bool { connection.state == .connected }
+    /// The only state in which what is on screen is the device as it is right now.
+    private var live: Bool { linkUp && info.status == "idle" && controller.hasFrame }
+
+    private var dotColor: Color {
+        if live { return .green }
+        if !linkUp { return .red }
+        switch info.status {
+        case "idle", "starting": return .orange
+        case "disabled": return .gray
+        default: return .red
+        }
+    }
+    private var stateText: String {
+        if !linkUp { return "未连接到 Mac" }
+        switch info.status {
+        case "idle": return "等待画面"
+        case "starting": return "启动中"
+        case "disabled": return "已暂停"
+        case "offline": return "离线"
+        default: return "需处理"
+        }
+    }
+    /// Changes whenever a new wait for the picture begins.
+    private var waitingForPicture: Bool { linkUp && info.status == "idle" && !controller.hasFrame }
     private var quality: StreamQuality { StreamQuality(rawValue: qualityRaw) ?? .balanced }
 
     var body: some View {
@@ -22,9 +52,10 @@ struct ControlView: View {
             Color.black.ignoresSafeArea()
             RemoteScreenView(target: info, connection: connection, controller: controller)
                 .ignoresSafeArea()
-                .opacity(controller.hasFrame && info.status == "idle" ? 1 : 0.35)
+                .opacity(live ? 1 : 0.35)
+                .allowsHitTesting(live)
 
-            if info.status != "idle" || !controller.hasFrame {
+            if !live {
                 statusOverlay
             }
 
@@ -52,6 +83,28 @@ struct ControlView: View {
         .onChange(of: info.status) { _, s in
             // Device restarted / dropped: whatever is on screen is now stale until a new frame arrives.
             if s != "idle" { controller.hasFrame = false }
+            retrying = false
+        }
+        .onChange(of: info.detail) { _, _ in retrying = false }
+        .onChange(of: linkUp) { _, up in
+            // Lost the Mac: the picture is frozen from here on, never show it as live.
+            if !up { controller.hasFrame = false; retrying = false }
+        }
+        .task(id: waitingForPicture) {
+            pictureLate = false
+            guard waitingForPicture else { return }
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            guard !Task.isCancelled else { return }
+            // Ask again once; if it still does not come, offer a way out instead of spinning forever.
+            connection.subscribe(info.id, mode: "live", quality: quality)
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            guard !Task.isCancelled else { return }
+            pictureLate = true
+        }
+        .alert("Wi-Fi 直连被拦住了", isPresented: $showHint) {
+            Button("好") {}
+        } message: {
+            Text(info.hint ?? "")
         }
         .onChange(of: qualityRaw) { _, _ in connection.subscribe(info.id, mode: "live", quality: quality) }
         .sheet(isPresented: $showUnlock) {
@@ -80,17 +133,30 @@ struct ControlView: View {
             VStack(alignment: .leading, spacing: 1) {
                 Text(info.name).font(.system(size: 15, weight: .semibold))
                 HStack(spacing: 6) {
-                    Circle().fill(connection.state == .connected ? Color.green : Color.orange).frame(width: 6, height: 6)
-                    Text("\(controller.fps) fps")
-                    if let route = connection.route { Text(route) }
-                    if let rtt = connection.rttMs { Text("网络 \(rtt) ms") }
-                    Text(quality.label)
+                    Circle().fill(dotColor).frame(width: 6, height: 6)
+                    if live {
+                        Text("\(controller.fps) fps")
+                        if let route = connection.route { Text(route) }
+                        if let rtt = connection.rttMs { Text("网络 \(rtt) ms") }
+                        Text(quality.label)
+                    } else {
+                        Text(stateText)
+                        if linkUp, let route = connection.route { Text(route) }
+                    }
                 }
                 .font(.system(size: 11, weight: .medium).monospacedDigit())
                 .foregroundStyle(.white.opacity(0.6))
             }
             .padding(.horizontal, 12).padding(.vertical, 6)
             .background(.ultraThinMaterial, in: Capsule())
+            if live, info.hint != nil {
+                Button { showHint = true } label: {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 14)).foregroundStyle(.yellow)
+                        .frame(width: 34, height: 34)
+                        .background(.ultraThinMaterial, in: Circle())
+                }
+            }
             Spacer()
             Menu {
                 Picker("画质", selection: $qualityRaw) {
@@ -101,8 +167,8 @@ struct ControlView: View {
                 }
                 Button("还原缩放", systemImage: "arrow.down.right.and.arrow.up.left") { controller.resetZoom() }
                 if !info.isMac {
-                    Button("重启 WDA", systemImage: "arrow.clockwise") { connection.control(info.id, "restart") }
-                    Button("暂停这台设备", systemImage: "pause.circle") { connection.control(info.id, "stop"); dismiss() }
+                    Button("重启 WDA", systemImage: "arrow.clockwise") { restart() }.disabled(!linkUp)
+                    Button("暂停这台设备", systemImage: "pause.circle") { connection.control(info.id, "stop"); dismiss() }.disabled(!linkUp)
                 }
             } label: {
                 CircleButtonLabel(system: "ellipsis")
@@ -134,8 +200,19 @@ struct ControlView: View {
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) { withAnimation { if toast == s { toast = nil } } }
     }
 
+    /// One tap is enough: the host keeps trying on its own, tapping again changes nothing.
+    private func restart() {
+        guard linkUp, !retrying else { return }
+        retrying = true
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        connection.control(info.id, "restart")
+        if live { showToast("正在重启 WDA…") }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8) { retrying = false }
+    }
+
     /// Full-resolution screenshot of the remote screen, saved to this phone's Photos.
     private func takeScreenshot() {
+        guard live else { showToast("还没有连上，无法截屏"); return }
         guard !shooting else { return }
         shooting = true
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
@@ -147,6 +224,8 @@ struct ControlView: View {
     }
 
     private func key(_ k: String, _ mods: [String] = []) {
+        // Keys go nowhere unless the device is ready; say so instead of silently dropping them.
+        guard linkUp, info.status == "idle" else { showToast(linkUp ? "设备还没准备好" : "还没有连上 Mac"); return }
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         connection.input(info.id, ["k": "key", "key": k, "mods": mods])
     }
@@ -201,10 +280,23 @@ struct ControlView: View {
 
     @ViewBuilder private var statusOverlay: some View {
         VStack(spacing: 12) {
-            switch info.status {
+            if !linkUp {
+                ProgressView().tint(.white)
+                Text("与 Mac 的连接断开了").font(.headline)
+                Text("正在自动重连，画面恢复前这里显示的是旧画面。")
+                    .font(.footnote).foregroundStyle(.white.opacity(0.7)).multilineTextAlignment(.center)
+                Button("立即重连") { connection.connect() }
+                    .buttonStyle(.bordered)
+            } else if retrying {
+                ProgressView().tint(.white)
+                Text("正在重试…").font(.subheadline)
+            } else { switch info.status {
             case "idle":
                 ProgressView().tint(.white)
-                Text("正在接收画面…").font(.subheadline)
+                Text(pictureLate ? "画面还没有传过来" : "正在接收画面…").font(.subheadline)
+                if pictureLate && !info.isMac {
+                    Button("重启 WDA") { restart() }.buttonStyle(.bordered)
+                }
             case "starting":
                 ProgressView().tint(.white)
                 Text(info.detail).font(.subheadline).multilineTextAlignment(.center)
@@ -220,10 +312,12 @@ struct ControlView: View {
                     Button("在 Mac 上请求权限") { connection.control(info.id, "requestPermissions") }
                         .buttonStyle(.bordered)
                 } else {
-                    Button("重试") { connection.control(info.id, "restart") }
+                    Button("重试") { restart() }
                         .buttonStyle(.borderedProminent).tint(.purple)
+                    Text("主机也会自动重试，不需要反复点。")
+                        .font(.caption).foregroundStyle(.white.opacity(0.6))
                 }
-            }
+            } }
         }
         .foregroundStyle(.white)
         .padding(24)

@@ -163,19 +163,23 @@ struct HomeView: View {
                 LazyVGrid(columns: columns, spacing: 16) {
                     ForEach(visible) { t in
                         Button { if isSelf(t) { selfTapped = true } else { open = t } } label: {
+                            let up = store.connection(for: t)?.state == .connected
                             if t.info.isMac {
-                                MacCard(target: t, image: store.connection(for: t)?.thumbs[t.info.id])
+                                MacCard(target: t, image: store.connection(for: t)?.thumbs[t.info.id], linkUp: up)
                             } else {
-                                PhoneCard(target: t, image: store.connection(for: t)?.thumbs[t.info.id], isSelf: isSelf(t))
+                                PhoneCard(target: t, image: store.connection(for: t)?.thumbs[t.info.id], isSelf: isSelf(t), linkUp: up)
                             }
                         }
                         .buttonStyle(.plain)
                         .contextMenu {
-                            if !t.info.isMac {
+                            if !t.info.isMac, store.connection(for: t)?.state == .connected {
                                 if t.info.status == "disabled" {
                                     Button("启动", systemImage: "play") { store.connection(for: t)?.control(t.info.id, "start") }
                                 } else {
-                                    Button("重启 WDA", systemImage: "arrow.clockwise") { store.connection(for: t)?.control(t.info.id, "restart") }
+                                    Button("重启 WDA", systemImage: "arrow.clockwise") {
+                                        store.connection(for: t)?.control(t.info.id, "restart")
+                                        store.banner = "正在重启 \(t.info.name) 的 WDA…"
+                                    }
                                     Button("暂停", systemImage: "pause") { store.connection(for: t)?.control(t.info.id, "stop") }
                                 }
                             }
@@ -219,9 +223,14 @@ struct HomeView: View {
 
 struct StatusPill: View {
     let info: TargetInfo
+    /// Is the Mac this device hangs off connected? If not, nothing the host said earlier still holds.
+    var linkUp = true
     var body: some View {
         HStack(spacing: 5) {
-            switch info.status {
+            switch linkUp ? info.status : "nolink" {
+            case "nolink":
+                Image(systemName: "wifi.slash").font(.system(size: 10))
+                Text("未连接")
             case "idle":
                 Circle().fill(Color.green).frame(width: 7, height: 7)
                 Text("空闲")
@@ -267,6 +276,8 @@ struct Thumb: View {
 struct MacCard: View {
     let target: RemoteTarget
     let image: UIImage?
+    var linkUp = true
+    private var ok: Bool { linkUp && target.info.status == "idle" }
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             VStack(spacing: 0) {
@@ -280,16 +291,16 @@ struct MacCard: View {
                 }
                 .padding(.horizontal, 8).frame(height: 22)
                 .background(Color(white: 0.15))
-                Thumb(image: image, aspect: target.info.aspect, dim: target.info.status != "idle")
+                Thumb(image: image, aspect: target.info.aspect, dim: !ok)
                     .overlay {
-                        if target.info.status != "idle" || image == nil { StatusPill(info: target.info) }
+                        if !ok || image == nil { StatusPill(info: target.info, linkUp: linkUp) }
                     }
             }
             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.white.opacity(0.08)))
             HStack(spacing: 4) {
                 Image(systemName: "desktopcomputer").font(.system(size: 10))
-                Text(target.info.status == "idle" ? target.info.model : target.info.detail).lineLimit(1)
+                Text(!linkUp ? "未连接到这台 Mac" : target.info.status == "idle" ? target.info.model : target.info.detail).lineLimit(1)
             }
             .font(.system(size: 11))
             .foregroundStyle(.white.opacity(0.55))
@@ -302,11 +313,12 @@ struct PhoneCard: View {
     let target: RemoteTarget
     let image: UIImage?
     var isSelf = false
+    var linkUp = true
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Thumb(image: image, aspect: target.info.aspect, dim: target.info.status != "idle")
+            Thumb(image: image, aspect: target.info.aspect, dim: !linkUp || target.info.status != "idle")
                 .overlay(alignment: .bottom) {
-                    StatusPill(info: target.info).padding(.bottom, 8)
+                    StatusPill(info: target.info, linkUp: linkUp).padding(.bottom, 8)
                 }
                 .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Color.white.opacity(0.1)))

@@ -39,6 +39,8 @@ struct TargetInfo: Codable, Identifiable, Equatable {
     var connection: String
     var productType: String?
     var lanIP: String?
+    /// Control works, but something on the device should be fixed (the host explains what).
+    var hint: String?
 
     var isMac: Bool { kind == "mac" }
     var aspect: CGFloat { width > 0 && height > 0 ? CGFloat(width / height) : (isMac ? 1.6 : 0.46) }
@@ -223,6 +225,7 @@ final class HostConnection: ObservableObject {
         router.attach(nil)
         task?.cancel(with: .goingAway, reason: nil)
         task = nil
+        rttMs = nil   // a number from the dead link would look like a live measurement
     }
 
     private var orderedAddresses: [String] {
