@@ -55,10 +55,12 @@ struct ControlView: View {
         }
         .onChange(of: qualityRaw) { _, _ in connection.subscribe(info.id, mode: "live", quality: quality) }
         .sheet(isPresented: $showUnlock) {
-            UnlockSheet(target: info) { code in
-                connection.input(info.id, ["k": "unlockCode", "s": code])
+            UnlockSheet(target: info, send: { code, remember in
+                connection.input(info.id, ["k": "unlockCode", "s": code, "remember": remember])
                 showToast("正在解锁…")
-            }
+            }, forget: {
+                connection.input(info.id, ["k": "forgetCode"])
+            })
             .presentationDetents([.medium])
         }
         .sheet(isPresented: $showPassword) {

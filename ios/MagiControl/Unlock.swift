@@ -70,7 +70,9 @@ enum PasscodeVault {
 /// from screen capture), so the code is entered here and typed on the remote in one go.
 struct UnlockSheet: View {
     let target: TargetInfo
-    var send: (String) -> Void
+    /// (code, remember): when remembered, the Mac also keeps it and unlocks this phone by itself.
+    var send: (String, Bool) -> Void
+    var forget: () -> Void = {}
     @Environment(\.dismiss) private var dismiss
     @State private var code = ""
     @State private var remember = true
@@ -86,7 +88,7 @@ struct UnlockSheet: View {
                         Button {
                             Task {
                                 if let c = await PasscodeVault.load(target.id, reason: "解锁 \(target.name)") {
-                                    send(c); dismiss()
+                                    send(c, true); dismiss()
                                 } else {
                                     error = "面容 ID 验证未通过"
                                 }
@@ -95,10 +97,10 @@ struct UnlockSheet: View {
                             Label("用面容 ID 解锁", systemImage: "faceid").font(.headline)
                         }
                         Button("忘记已保存的密码", role: .destructive) {
-                            PasscodeVault.delete(target.id); saved = false; focused = true
+                            PasscodeVault.delete(target.id); forget(); saved = false; focused = true
                         }
                     } footer: {
-                        Text("密码只保存在这台手机的钥匙串里，每次使用都要通过面容 ID。")
+                        Text("密码保存在这台手机和你的 Mac 的钥匙串里。手机自己锁屏后，只要有人打开它，Mac 会自动解锁，不用再输。")
                     }
                 } else {
                     Section {
@@ -107,7 +109,7 @@ struct UnlockSheet: View {
                             .textContentType(.oneTimeCode)
                             .focused($focused)
                             .onSubmit(unlock)
-                        Toggle("记住密码（面容 ID 保护）", isOn: $remember)
+                        Toggle("记住密码，以后自动解锁", isOn: $remember)
                         Button("解锁", action: unlock).disabled(code.isEmpty)
                     } footer: {
                         Text("iOS 出于安全会在截屏/录屏里隐藏锁屏密码键盘，所以远端画面上看不到键盘。在这里输入后，会自动唤醒、上滑并输入密码。")
@@ -132,7 +134,7 @@ struct UnlockSheet: View {
     private func unlock() {
         guard !code.isEmpty else { return }
         if remember { PasscodeVault.save(code, for: target.id) }
-        send(code)
+        send(code, remember)
         code = ""
         dismiss()
     }

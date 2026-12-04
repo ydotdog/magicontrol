@@ -47,6 +47,11 @@ final class IPhoneTarget: Target {
     /// True once a WDA session is up. Gates streaming (the status string is updated asynchronously,
     /// so checking it right after connecting raced and left the stream off after every restart).
     private var sessionReady = false
+    /// Auto-unlock bookkeeping. A wrong saved code must never be retried in a loop (iOS disables
+    /// the phone after repeated failures), so one failed attempt turns auto-unlock off until a new
+    /// code is entered.
+    private var autoUnlockAt = Date.distantPast
+    private var autoUnlockBroken = false
 
     var enabled: Bool
 
@@ -274,6 +279,7 @@ final class IPhoneTarget: Target {
                     self.set("idle", self.record.transport == "wired" ? "数据线连接" : "无线连接")
                     self.applyStream()
                     self.startSizeTimer()
+                    self.autoUnlockIfNeeded()
                 }
             } catch {
                 set("error", "WDA 会话失败：\(error)")
@@ -301,6 +307,7 @@ final class IPhoneTarget: Target {
                     hubQueue.async {
                         self.healthFailures = 0
                         if s != self.size { self.size = s; Hub.shared.targetChanged() }
+                        self.autoUnlockIfNeeded()
                         // Self-heal: someone is watching but no stream is running.
                         if self.demand != .none, self.reader == nil, self.mjpegFailures == 0 { self.applyStream() }
                         if self.status != "idle" { self.set("idle", self.record.transport == "wired" ? "数据线连接" : "无线连接") }
@@ -356,9 +363,11 @@ final class IPhoneTarget: Target {
     // MARK: streaming
 
     func setDemand(_ d: StreamDemand, quality q: StreamQuality) {
+        let wasLive = demand == .live
         demand = d
         quality = q
         applyStream()
+        if d == .live && !wasLive { autoUnlockAt = .distantPast; autoUnlockIfNeeded() }
     }
 
     private func applyStream() {
@@ -452,6 +461,38 @@ final class IPhoneTarget: Target {
         }
     }
 
+    /// Wake → reveal the passcode pad → type. The pad itself is invisible in the stream (iOS blanks
+    /// secure UI from screen capture), so it's done in one go. Returns whether the phone is unlocked.
+    private func runUnlock(_ c: WDAClient, _ code: String) async -> Bool {
+        guard await c.isLocked() else { return true }
+        _ = try? await c.unlock()
+        try? await Task.sleep(nanoseconds: 900_000_000)
+        if await c.isLocked() {
+            let w = size.width, h = size.height
+            // Swipe up from the bottom edge to reveal the passcode pad (Face ID iPhones).
+            _ = try? await c.swipe(from: CGPoint(x: w / 2, y: h - 2), to: CGPoint(x: w / 2, y: h * 0.4), durationMs: 250)
+            try? await Task.sleep(nanoseconds: 700_000_000)
+        }
+        try? await c.type(code)
+        try? await Task.sleep(nanoseconds: 1_200_000_000)
+        return !(await c.isLocked())
+    }
+
+    /// Someone is looking at this phone and it locked itself: unlock it with the passcode saved on
+    /// this Mac, so nobody has to type it again.
+    private func autoUnlockIfNeeded() {
+        guard demand == .live, sessionReady, !autoUnlockBroken, !inputBusy,
+              Date().timeIntervalSince(autoUnlockAt) > 15,
+              let code = PasscodeStore.load(record.udid) else { return }
+        autoUnlockAt = Date()
+        enqueue("text") { c in
+            guard await c.isLocked() else { return }
+            let ok = await self.runUnlock(c, code)
+            Log.info("[\(self.record.name)] auto-unlock \(ok ? "ok" : "failed — paused until a new passcode is entered")")
+            if !ok { hubQueue.async { self.autoUnlockBroken = true } }
+        }
+    }
+
     func screenshot(_ done: @escaping (Data?, String?) -> Void) {
         guard let client = wda else { done(nil, "设备未连接"); return }
         Task {
@@ -485,18 +526,17 @@ final class IPhoneTarget: Target {
             // Wake → bring up the passcode pad → type the code. The pad itself is invisible in the
             // stream (iOS blanks secure UI from screen capture), so do it in one go.
             guard let code = e["s"] as? String, !code.isEmpty else { return }
+            let remember = (e["remember"] as? Bool) ?? true
+            let udid = record.udid
             enqueue("text") { c in
-                guard await c.isLocked() else { return }
-                _ = try? await c.unlock()
-                try? await Task.sleep(nanoseconds: 900_000_000)
-                if await c.isLocked() {
-                    let w = self.size.width, h = self.size.height
-                    // Swipe up from the bottom edge to reveal the passcode pad (Face ID iPhones).
-                    _ = try? await c.swipe(from: CGPoint(x: w / 2, y: h - 2), to: CGPoint(x: w / 2, y: h * 0.4), durationMs: 250)
-                    try? await Task.sleep(nanoseconds: 700_000_000)
-                }
-                try await c.type(code)
+                let ok = await self.runUnlock(c, code)
+                if remember && ok { PasscodeStore.save(code, for: udid) }
+                hubQueue.async { if ok { self.autoUnlockBroken = false } }
+                Log.info("[\(self.record.name)] unlock \(ok ? "ok" : "failed")\(remember && ok ? ", passcode saved on Mac" : "")")
             }
+        case "forgetCode":
+            PasscodeStore.delete(record.udid)
+            Log.info("[\(record.name)] saved passcode removed")
         case "text":
             guard let s = e["s"] as? String, !s.isEmpty else { return }
             enqueue("text") { try await $0.type(s) }
