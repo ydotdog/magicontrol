@@ -73,6 +73,10 @@ enum Agents {
                 run.start(text, model: model)
                 return
             }
+            if (obj["after"] as? Int ?? 0) > 0 {
+                session.sendJSON(["t": "agent", "id": id, "ev": "gone"])
+                return
+            }
             let targetId = obj["target"] as? String ?? ""
             let run = AgentRun(id: id, targetId: targetId)
             if let g = session.grant {

@@ -170,7 +170,7 @@ final class AgentSession: ObservableObject {
             self.modelId = model.id
             self.conn = conn
         }
-        let sent = conn?.agent(["op": "start", "id": taskId ?? "", "target": target.info.id, "model": model.id, "text": text]) ?? false
+        let sent = conn?.agent(["op": "start", "id": taskId ?? "", "target": target.info.id, "model": model.id, "text": text, "after": lastEvent]) ?? false
         guard sent else {
             messages.append(AgentMessage(role: .notice, text: "连不上「\(target.hostName)」，这条任务没有发出去。"))
             return
@@ -292,9 +292,11 @@ final class AgentSession: ObservableObject {
             }
             if let o = outcome { notify(o.title, o.detail) }
         case "gone":
+            taskId = nil
+            lastEvent = 0
             guard running else { return }
             finish()
-            messages.append(AgentMessage(role: .notice, text: "Mac 上的 MagiHost 重启过，这个任务中断了。"))
+            messages.append(AgentMessage(role: .notice, text: "Mac 上的任务记录已失效，请重新发送消息开始新任务。"))
         default:
             break
         }
