@@ -178,7 +178,18 @@ final class WDAClient {
     }
 
     func home() async throws { try await request("POST", "/wda/homescreen", [String: Any]()) }
-    func lock() async throws { try await request("POST", "/wda/lock", [String: Any]()) }
+    /// Locks the screen with a short click of the side button. WDA's own /wda/lock holds the button
+    /// for half a second on iOS 27, which is long enough to call up Siri instead.
+    func lock() async throws {
+        if await isLocked() { return }
+        for hold in [0.12, 0.25] {   // both well short of the press-and-hold that starts Siri
+            try await sessionCall("POST", "/wda/performIoHidEvent", ["page": 0x0C, "usage": 0x30, "duration": hold])
+            for _ in 0..<6 {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                if await isLocked() { return }
+            }
+        }
+    }
     func unlock() async throws { try await request("POST", "/wda/unlock", [String: Any]()) }
 }
 
