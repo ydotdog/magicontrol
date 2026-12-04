@@ -39,6 +39,13 @@ final class WDAClient {
         return value
     }
 
+    /// The phone's own Wi-Fi address, as WDA reports it.
+    func deviceIP() async -> String? {
+        guard let v = try? await request("GET", "/status", timeout: 3) as? [String: Any],
+              let ip = (v["ios"] as? [String: Any])?["ip"] as? String, !ip.isEmpty else { return nil }
+        return ip
+    }
+
     func status() async -> Bool {
         (try? await request("GET", "/status", timeout: 3)) != nil
     }

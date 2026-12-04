@@ -80,13 +80,13 @@ struct HostConfig: Codable {
 enum Proc {
     /// Runs a command to completion and returns stdout.
     @discardableResult
-    static func run(_ path: String, _ args: [String], timeout: TimeInterval = 30) -> (code: Int32, out: String) {
+    static func run(_ path: String, _ args: [String], timeout: TimeInterval = 30, mergeErrors: Bool = false) -> (code: Int32, out: String) {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: path)
         p.arguments = args
         let pipe = Pipe()
         p.standardOutput = pipe
-        p.standardError = FileHandle.nullDevice
+        if mergeErrors { p.standardError = pipe } else { p.standardError = FileHandle.nullDevice }
         do { try p.run() } catch { return (-1, "") }
         var data = Data()
         let reader = DispatchQueue(label: "proc.read")

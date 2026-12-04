@@ -21,7 +21,13 @@ func hostURL(_ host: String, _ port: Int) -> URL {
     URL(string: host.contains(":") ? "http://[\(host)]:\(port)" : "http://\(host):\(port)")!
 }
 
-/// An iPhone/iPad driven through WebDriverAgent, launched by `xcodebuild test-without-building`.
+/// An iPhone/iPad driven through WebDriverAgent.
+///
+/// WDA is started as a standalone app on the phone (`devicectl device process launch`), so it keeps
+/// running when the cable is pulled, when the Mac sleeps and when MagiHost restarts — and as long
+/// as it runs, the phone can be reached over Wi-Fi and unlocked remotely. iOS only refuses to
+/// *start* an app on a locked phone, so the fewer times WDA has to be started the better.
+/// `xcodebuild test-without-building` is the fallback (it also installs the runner the first time).
 final class IPhoneTarget: Target {
     let id: String
     var record: DeviceRecord
@@ -46,6 +52,7 @@ final class IPhoneTarget: Target {
     private var retryDelay: TimeInterval = 5
     private var stopped = false
     private var launching = false
+    private var forceRelaunch = false
     private var sizeTimer: DispatchSourceTimer?
     private struct PendingInput { let kind: String; let at: Date; let work: (WDAClient) async throws -> Void }
     private var inputQueue: [PendingInput] = []
@@ -102,7 +109,7 @@ final class IPhoneTarget: Target {
         if !r.reachable && wda == nil && runner == nil && enabled {
             set("offline", "Mac 连不上这台 iPhone：请点亮并解锁它。插着线的话，在 iPhone 上点“允许/信任”这台电脑")
         }
-        if becameReachable && enabled && runner == nil { launch() }
+        if becameReachable && enabled && runner == nil && wda == nil { retryDelay = 5; launch() }
         Hub.shared.targetChanged()
     }
 
@@ -110,26 +117,116 @@ final class IPhoneTarget: Target {
 
     func launch() {
         guard enabled, !launching, runner == nil else { return }
-        guard record.reachable else { set("offline", "Mac 连不上这台 iPhone：请点亮并解锁它。插着线的话，在 iPhone 上点“允许/信任”这台电脑"); return }
         guard let xctestrun = WDABuild.findXctestrun() else {
             set("error", "未找到 WDA 构建，请运行 scripts/build-wda.sh")
             return
         }
         launching = true
         stopped = false
-        set("starting", "正在启动 WDA…")
+        let reachable = record.reachable
+        let force = forceRelaunch
+        forceRelaunch = false
+        if reachable { set("starting", "正在启动 WDA…") }
 
-        // If WDA is already running on the phone (e.g. left over), reuse it.
         Task {
+            // WDA usually is still running on the phone — over Wi-Fi even when the Mac's own device
+            // link is down (phone locked, cable pulled). Use it.
             if let url = await self.probeExisting() {
-                hubQueue.async { self.launching = false; self.connect(url) }
+                // A restart was asked for — but never kill WDA on a locked phone: iOS would not
+                // let it start again until someone unlocks the phone by hand.
+                let locked = force ? await WDAClient(base: url).isLocked() : false
+                if !force || locked || !reachable {
+                    hubQueue.async { self.launching = false; self.connect(url) }
+                    return
+                }
+            }
+            guard reachable else {
+                await self.onHub {
+                    self.launching = false
+                    self.set("offline", "WDA 没在运行，Mac 也连不上这台 iPhone：请点亮并解锁它一次")
+                    self.scheduleRelaunch()
+                }
                 return
             }
-            hubQueue.async { self.spawnRunner(xctestrun) }
+            await self.launchStandalone(fallback: xctestrun)
         }
     }
 
+    /// Starts the runner app directly on the phone. Falls back to xcodebuild when the runner is not
+    /// installed yet or does not come up.
+    private func launchStandalone(fallback xctestrun: String) async {
+        guard let bundle = WDABuild.runnerBundleID(xctestrun: xctestrun) else {
+            await onHub { self.spawnRunner(xctestrun) }
+            return
+        }
+        let udid = record.udid, name = record.name
+        let result: (code: Int32, out: String) = await withCheckedContinuation { cont in
+            DispatchQueue.global(qos: .userInitiated).async {
+                cont.resume(returning: Proc.run("/usr/bin/xcrun", ["devicectl", "device", "process", "launch", "--device", udid,
+                                                                  "--terminate-existing", bundle], timeout: 40, mergeErrors: true))
+            }
+        }
+        if result.code == 0 {
+            Log.info("[\(name)] WDA launched on the phone (standalone)")
+            for _ in 0..<12 {
+                if let url = await probeExisting() {
+                    await onHub { self.launching = false; self.connect(url) }
+                    return
+                }
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            }
+            Log.info("[\(name)] standalone WDA did not answer, falling back to xcodebuild")
+            await onHub { self.spawnRunner(xctestrun) }
+            return
+        }
+        let out = result.out
+        Log.info("[\(name)] standalone launch failed (\(result.code)): \(out.suffix(400).replacingOccurrences(of: "\n", with: " "))")
+        let lower = out.lowercased()
+        if lower.contains("locked") {
+            // iOS will not start any app on a locked phone. Keep looking; start it once it is unlocked.
+            await onHub {
+                self.launching = false
+                self.set("starting", "WDA 没在运行，iOS 不允许在锁屏时启动它：请解锁这台 iPhone 一次（之后可以远程解锁）")
+                self.scheduleRelaunch()
+            }
+        } else if lower.contains("not installed") || lower.contains("was not found") || lower.contains("no such") || lower.contains("invalid bundle") {
+            await onHub { self.spawnRunner(xctestrun) }
+        } else {
+            await onHub {
+                self.launching = false
+                self.set("offline", "Mac 连不上这台 iPhone：请点亮并解锁它。插着线的话，在 iPhone 上点“允许/信任”这台电脑")
+                self.scheduleRelaunch()
+            }
+        }
+    }
+
+    private func scheduleRelaunch() {
+        let delay = retryDelay
+        retryDelay = min(retryDelay * 2, 30)
+        hubQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, self.enabled, !self.stopped, self.runner == nil, self.wda == nil else { return }
+            self.launch()
+        }
+    }
+
+    /// WDA stopped answering on every address: forget it and start over (reuse it if it comes back,
+    /// start it again otherwise).
+    private func lostAgent() {
+        guard runner == nil, !launching else { return }
+        Log.info("[\(record.name)] WDA is gone, recovering")
+        inputQueue.removeAll()
+        sessionReady = false
+        Hub.shared.dropFrame(id)
+        teardownStream()
+        wda = nil
+        sizeTimer?.cancel(); sizeTimer = nil
+        healthFailures = 0
+        retryDelay = 5
+        launch()
+    }
+
     private var portBase: Int { 18200 + index * 10 }
+    private var linkLabel: String { wda?.base.host == "127.0.0.1" ? "数据线连接" : "无线连接" }
 
     /// `devicectl` takes a second or more: run it off the async executor's threads.
     private func currentTunnelIP() async -> String? {
@@ -296,10 +393,12 @@ final class IPhoneTarget: Target {
             do {
                 _ = try await client.ensureSession()
                 let s = try await client.windowSize()
+                // Remember the phone's Wi-Fi address: that is how it is found without a cable.
+                if let ip = await client.deviceIP() { WDABuild.lastKnownIP[self.record.udid] = ip }
                 hubQueue.async {
                     self.size = s
                     self.sessionReady = true
-                    self.set("idle", self.record.transport == "wired" ? "数据线连接" : "无线连接")
+                    self.set("idle", self.linkLabel)
                     self.applyStream()
                     self.startSizeTimer()
                     self.autoUnlockIfNeeded()
@@ -333,14 +432,16 @@ final class IPhoneTarget: Target {
                         self.autoUnlockIfNeeded()
                         // Self-heal: someone is watching but no stream is running.
                         if self.demand != .none, self.reader == nil, self.mjpegFailures == 0 { self.applyStream() }
-                        if self.status != "idle" { self.set("idle", self.record.transport == "wired" ? "数据线连接" : "无线连接") }
+                        if self.status != "idle" { self.set("idle", self.linkLabel) }
                     }
                 } else {
                     hubQueue.async {
                         self.healthFailures += 1
                         if !streaming && !self.inputBusy && self.healthFailures >= 2 {
-                            self.set("offline", "WDA 无响应（iPhone 可能已锁屏或断网）")
+                            self.set("offline", "WDA 无响应（iPhone 可能断网了）")
                         }
+                        // Standalone WDA has no process on the Mac to tell us it died.
+                        if !streaming && self.healthFailures >= 3 { self.lostAgent() }
                     }
                 }
             }
@@ -643,9 +744,7 @@ final class IPhoneTarget: Target {
             let fresh = IPhoneManager.listDevices().first { $0.udid == udid }
             hubQueue.async {
                 if let fresh { self.update(record: fresh) }
-                if self.record.reachable { self.launch() } else {
-                    self.set("offline", "Mac 连不上这台 iPhone：请点亮并解锁它。插着线的话，在 iPhone 上点“允许/信任”这台电脑")
-                }
+                self.launch()
                 IPhoneManager.shared.rescan()
             }
         }
@@ -668,6 +767,7 @@ final class IPhoneTarget: Target {
             Log.info("[\(record.name)] user restart (reachable=\(record.reachable))")
             shutdown()
             enabled = true
+            forceRelaunch = true
             retryDelay = 3
             hubQueue.asyncAfter(deadline: .now() + 1) { self.wakeThenLaunch() }
         default: break
@@ -828,6 +928,13 @@ enum WDABuild {
     }
 
     static var buildDir: URL { HostConfig.dir.appendingPathComponent("wda") }
+
+    /// Bundle identifier of the built runner app (what `devicectl` launches on the phone).
+    static func runnerBundleID(xctestrun: String) -> String? {
+        let products = URL(fileURLWithPath: xctestrun).deletingLastPathComponent()
+        let plist = products.appendingPathComponent("Debug-iphoneos/WebDriverAgentRunner-Runner.app/Info.plist")
+        return NSDictionary(contentsOf: plist)?["CFBundleIdentifier"] as? String
+    }
 
     static func findXctestrun() -> String? {
         if let p = IPhoneManager.shared.config.xctestrun, FileManager.default.fileExists(atPath: p) { return p }
