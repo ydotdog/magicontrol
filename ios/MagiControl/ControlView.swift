@@ -345,6 +345,10 @@ struct ControlView: View {
             case "disabled":
                 Image(systemName: "pause.circle").font(.system(size: 34))
                 Text("这台设备已暂停").font(.headline)
+                // Says why when the host paused it on its own (automation ended on the phone).
+                if info.detail.contains("自动化") {
+                    Text(info.detail).font(.subheadline).multilineTextAlignment(.center)
+                }
                 Button("启动") { connection.control(info.id, "start") }
                     .buttonStyle(.borderedProminent).tint(.purple)
             default:

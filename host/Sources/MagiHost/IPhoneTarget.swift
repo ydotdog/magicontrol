@@ -57,6 +57,11 @@ final class IPhoneTarget: Target {
     /// starting it again helps, so the next launch replaces it instead of connecting to it.
     private var agentBroken = false
     private var sessionFailures = 0
+    /// Automation was ended on the phone itself: the phone is its owner's until they ask for it
+    /// back from the app. Nothing starts WDA on its own meanwhile.
+    private var heldByOwner = false
+    /// When this host last started WDA itself. A WDA that young may simply not be ready yet.
+    private var startedAgentAt = Date.distantPast
     /// How many times in a row a broken WDA was replaced without getting a working one.
     private var replacements = 0
     /// Something the person should fix on the phone although control works right now.
@@ -129,7 +134,7 @@ final class IPhoneTarget: Target {
 
     /// `quiet`: an automatic retry — keep whatever the status says instead of flashing "connecting".
     func launch(quiet: Bool = false) {
-        guard enabled, !launching, runner == nil, wda == nil || forceRelaunch else { return }
+        guard enabled, !heldByOwner, !launching, runner == nil, wda == nil || forceRelaunch else { return }
         guard let xctestrun = WDABuild.findXctestrun() else {
             set("error", "未找到 WDA 构建，请运行 scripts/build-wda.sh")
             return
@@ -221,6 +226,7 @@ final class IPhoneTarget: Target {
             }
             WDABuild.standaloneInstalled[udid] = stamp
         }
+        await onHub { self.startedAgentAt = Date() }
         let result = await devicectl(["device", "process", "launch", "--device", udid, "--terminate-existing", bundle], timeout: 40)
         guard seq == launchSeq else { return }
         if result.code == 0 {
@@ -380,6 +386,7 @@ final class IPhoneTarget: Target {
         do {
             try p.run()
             runner = p
+            startedAgentAt = Date()
             Log.info("[\(record.name)] xcodebuild started pid=\(p.processIdentifier)")
         } catch {
             launching = false
@@ -452,8 +459,8 @@ final class IPhoneTarget: Target {
                     // otherwise control is lost the moment the cable is pulled.
                     if url.host != ip { lanBlocked = !(await WDAClient(base: hostURL(ip, 8100)).status(timeout: 2)) }
                 }
-                let newHint = lanBlocked ? "这台 iPhone 拦住了 Wi-Fi 直连，拔线或锁屏久了可能连不上。请在它的 设置 › App › WebDriverAgentRunner-Runner › 无线数据 里选“无线局域网与蜂窝网络”" : nil
-                if lanBlocked { Log.info("[\(self.record.name)] WDA answers on \(url.host ?? "?") but not on its Wi-Fi address (Wireless Data permission off?)") }
+                let newHint = lanBlocked ? "这台 iPhone 拦住了 Mac 通过 Wi-Fi 直连 WDA，拔线后可能连不上。请在它的 设置 › 隐私与安全性 › 本地网络 里打开 WebDriverAgentRunner-Runner，并在 设置 › App › WebDriverAgentRunner-Runner › 无线数据 里选“无线局域网与蜂窝网络”" : nil
+                if lanBlocked { Log.info("[\(self.record.name)] WDA answers on \(url.host ?? "?") but not on its Wi-Fi address (iOS drops the connection: Local Network / Wireless Data permission of the runner app)") }
                 hubQueue.async {
                     guard self.wda === client else { return }   // stopped or replaced meanwhile
                     self.agentBroken = false
@@ -471,7 +478,10 @@ final class IPhoneTarget: Target {
                 Log.info("[\(self.record.name)] WDA session failed on \(url.absoluteString): \(error)")
                 hubQueue.async {
                     guard self.wda === client else { return }
-                    if self.runner != nil, "\(error)".contains("Not authorized") {
+                    let unauthorized = "\(error)".contains("Not authorized")
+                    if unauthorized, Date().timeIntervalSince(self.startedAgentAt) > 30 {
+                        self.handOver()
+                    } else if self.runner != nil, unauthorized {
                         self.replaceRunner()
                     } else if self.runner != nil {
                         self.set("starting", "WDA 还没准备好，正在重试…")
@@ -482,7 +492,7 @@ final class IPhoneTarget: Target {
                         self.sessionFailures += 1
                         // It answered and then refused the work: iOS took its permission to drive
                         // the screen away (or it is stuck). Connecting to it again never helps.
-                        if "\(error)".contains("Not authorized") || self.sessionFailures >= 3 {
+                        if unauthorized || self.sessionFailures >= 3 {
                             if !self.agentBroken { Log.info("[\(self.record.name)] WDA answers but cannot work, replacing it") }
                             self.agentBroken = true
                             self.retryDelay = min(self.retryDelay, 3)
@@ -512,8 +522,7 @@ final class IPhoneTarget: Target {
                 if case .failure(let error) = answer, "\(error)".contains("Not authorized") {
                     // iOS ended the automation session (someone stopped it on the phone, say).
                     hubQueue.async {
-                        guard self.wda === client else { return }
-                        if self.runner != nil { self.replaceRunner() } else { self.agentBroken = true; self.lostAgent() }
+                        if self.wda === client { self.handOver() }
                     }
                 } else if case .success(let s) = answer {
                     hubQueue.async {
@@ -538,6 +547,16 @@ final class IPhoneTarget: Target {
         }
         t.resume()
         sizeTimer = t
+    }
+
+    /// iOS ended the automation session of a WDA that had been running: someone stopped it on the
+    /// phone to use it by hand. Leave the phone alone until they tap Start in the app.
+    private func handOver() {
+        Log.info("[\(record.name)] automation was ended on the phone, waiting for the owner to start it again")
+        shutdown()
+        heldByOwner = true
+        agentBroken = true   // what is left on the phone cannot work: the next start replaces it
+        set("disabled", "这台 iPhone 上的自动化已被退出。点“启动”重新接管")
     }
 
     /// The WDA that xcodebuild started lost its permission to drive the screen: stop that run, and
@@ -867,17 +886,20 @@ final class IPhoneTarget: Target {
         switch action {
         case "start":
             Log.info("[\(record.name)] user start")
+            heldByOwner = false
             enabled = true
             IPhoneManager.shared.setEnabled(record.udid, true)
             retryDelay = 3
             wakeThenLaunch()
         case "stop":
+            heldByOwner = false
             enabled = false
             IPhoneManager.shared.setEnabled(record.udid, false)
             shutdown()
             set("disabled", "已暂停（点开可启动）")
         case "restart":
             Log.info("[\(record.name)] user restart (reachable=\(record.reachable), connected=\(wda != nil), launching=\(launching))")
+            heldByOwner = false
             enabled = true
             if wda == nil && runner == nil {
                 // Nothing is running, so this is "try again": tapping it repeatedly must not start
