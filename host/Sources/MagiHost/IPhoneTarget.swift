@@ -60,6 +60,7 @@ final class IPhoneTarget: Target {
     /// Automation was ended on the phone itself: the phone is its owner's until they ask for it
     /// back from the app. Nothing starts WDA on its own meanwhile.
     private var heldByOwner = false
+    private var standaloneMisses = 0
     /// When this host last started WDA itself. A WDA that young may simply not be ready yet.
     private var startedAgentAt = Date.distantPast
     /// How many times in a row a broken WDA was replaced without getting a working one.
@@ -230,9 +231,12 @@ final class IPhoneTarget: Target {
         let result = await devicectl(["device", "process", "launch", "--device", udid, "--terminate-existing", bundle], timeout: 40)
         guard seq == launchSeq else { return }
         if result.code == 0 {
-            let deadline = Date().addingTimeInterval(12)
+            // Be patient: the other way to start it (xcodebuild) installs the app again, and iOS
+            // then turns its Wireless Data permission off — the phone is lost once the cable is out.
+            let deadline = Date().addingTimeInterval(25)
             while Date() < deadline {
                 if let url = await probeExisting() {
+                    await onHub { self.standaloneMisses = 0 }
                     Log.info("[\(name)] standalone WDA is up after \(String(format: "%.1f", Date().timeIntervalSince(started))) s")
                     await onHub { if seq == self.launchSeq { self.launching = false; self.connect(url) } }
                     return
@@ -240,8 +244,11 @@ final class IPhoneTarget: Target {
                 guard seq == launchSeq else { return }
                 try? await Task.sleep(nanoseconds: 700_000_000)
             }
-            // Remember, so the next start does not waste this wait again.
-            WDABuild.standaloneFailed[udid] = stamp
+            // Twice in a row: remember, so the next start does not waste this wait again.
+            let misses = await withCheckedContinuation { (c: CheckedContinuation<Int, Never>) in
+                hubQueue.async { self.standaloneMisses += 1; c.resume(returning: self.standaloneMisses) }
+            }
+            if misses >= 2 { WDABuild.standaloneFailed[udid] = stamp }
             await fallBack("standalone WDA launched but never answered")
             return
         }
@@ -387,6 +394,8 @@ final class IPhoneTarget: Target {
             try p.run()
             runner = p
             startedAgentAt = Date()
+            // xcodebuild installs its own build of the runner over the one that starts by itself.
+            WDABuild.standaloneInstalled[record.udid] = nil
             Log.info("[\(record.name)] xcodebuild started pid=\(p.processIdentifier)")
         } catch {
             launching = false
@@ -1096,8 +1105,8 @@ enum WDABuild {
         set { UserDefaults.standard.set(newValue, forKey: "standaloneInstalled") }
     }
     static var standaloneFailed: [String: String] {
-        get { dict("standaloneFailed") }
-        set { UserDefaults.standard.set(newValue, forKey: "standaloneFailed") }
+        get { dict("standaloneFailedTwice") }
+        set { UserDefaults.standard.set(newValue, forKey: "standaloneFailedTwice") }
     }
 
     static func findXctestrun() -> String? {
