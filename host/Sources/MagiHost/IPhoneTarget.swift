@@ -53,6 +53,12 @@ final class IPhoneTarget: Target {
     private var stopped = false
     private var launching = false
     private var forceRelaunch = false
+    /// WDA still answers on the phone but iOS no longer lets it see or touch the screen. Only
+    /// starting it again helps, so the next launch replaces it instead of connecting to it.
+    private var agentBroken = false
+    private var sessionFailures = 0
+    /// How many times in a row a broken WDA was replaced without getting a working one.
+    private var replacements = 0
     /// Something the person should fix on the phone although control works right now.
     private var hint: String?
     private var sizeTimer: DispatchSourceTimer?
@@ -133,7 +139,9 @@ final class IPhoneTarget: Target {
         launchSeq += 1
         let seq = launchSeq
         let reachable = record.reachable
-        let force = forceRelaunch
+        let force = forceRelaunch || agentBroken
+        let broken = agentBroken
+        if broken { replacements += 1 }
         forceRelaunch = false
         if !quiet || status == "disabled" { set("starting", "正在连接这台 iPhone…") }
 
@@ -144,7 +152,7 @@ final class IPhoneTarget: Target {
                 // A restart was asked for — but never kill WDA on a locked phone: iOS would not
                 // let it start again until someone unlocks the phone by hand.
                 let locked = force ? await WDAClient(base: url).isLocked() : false
-                if !force || locked || !reachable {
+                if !broken, !force || locked || !reachable {
                     await self.onHub { if seq == self.launchSeq { self.launching = false; self.connect(url) } }
                     return
                 }
@@ -153,7 +161,9 @@ final class IPhoneTarget: Target {
                 await self.onHub {
                     guard seq == self.launchSeq else { return }
                     self.launching = false
-                    if self.waking {
+                    if broken {
+                        self.set("offline", "WDA 需要重新启动，但 Mac 现在连不上这台 iPhone。请插上数据线并解锁它，主机会自动接上")
+                    } else if self.waking {
                         self.set("starting", "正在重新连接这台 iPhone…")
                     } else {
                         self.set("offline", Self.unreachableText)
@@ -188,6 +198,10 @@ final class IPhoneTarget: Target {
         }
         guard let app = WDABuild.standaloneApp(xctestrun: xctestrun), let bundle = WDABuild.bundleID(of: app) else {
             await fallBack("no standalone WDA build (run scripts/build-wda.sh once)")
+            return
+        }
+        if replacements >= 2 {
+            await fallBack("WDA started on the phone keeps failing")
             return
         }
         let stamp = WDABuild.stamp(of: app)
@@ -442,6 +456,9 @@ final class IPhoneTarget: Target {
                 if lanBlocked { Log.info("[\(self.record.name)] WDA answers on \(url.host ?? "?") but not on its Wi-Fi address (Wireless Data permission off?)") }
                 hubQueue.async {
                     guard self.wda === client else { return }   // stopped or replaced meanwhile
+                    self.agentBroken = false
+                    self.sessionFailures = 0
+                    self.replacements = 0
                     self.size = s
                     self.hint = newHint
                     self.sessionReady = true
@@ -454,13 +471,25 @@ final class IPhoneTarget: Target {
                 Log.info("[\(self.record.name)] WDA session failed on \(url.absoluteString): \(error)")
                 hubQueue.async {
                     guard self.wda === client else { return }
-                    if self.runner != nil {
+                    if self.runner != nil, "\(error)".contains("Not authorized") {
+                        self.replaceRunner()
+                    } else if self.runner != nil {
                         self.set("starting", "WDA 还没准备好，正在重试…")
                         hubQueue.asyncAfter(deadline: .now() + 3) { if self.wda === client { self.connect(url) } }
                     } else {
                         // Look for it again from scratch (another address, or start it again).
                         self.wda = nil
-                        self.set("starting", "WDA 没有回应，正在重试…")
+                        self.sessionFailures += 1
+                        // It answered and then refused the work: iOS took its permission to drive
+                        // the screen away (or it is stuck). Connecting to it again never helps.
+                        if "\(error)".contains("Not authorized") || self.sessionFailures >= 3 {
+                            if !self.agentBroken { Log.info("[\(self.record.name)] WDA answers but cannot work, replacing it") }
+                            self.agentBroken = true
+                            self.retryDelay = min(self.retryDelay, 3)
+                            self.set("starting", "WDA 失效了，正在重新启动它…")
+                        } else {
+                            self.set("starting", "WDA 没有回应，正在重试…")
+                        }
                         self.scheduleRelaunch()
                     }
                 }
@@ -478,7 +507,15 @@ final class IPhoneTarget: Target {
             guard let self, let client = self.wda, !self.inputBusy else { return }
             let streaming = Date().timeIntervalSince(self.lastFrameAt) < 4
             Task {
-                if let s = try? await client.windowSize() {
+                let answer: Result<CGSize, Error>
+                do { answer = .success(try await client.windowSize()) } catch { answer = .failure(error) }
+                if case .failure(let error) = answer, "\(error)".contains("Not authorized") {
+                    // iOS ended the automation session (someone stopped it on the phone, say).
+                    hubQueue.async {
+                        guard self.wda === client else { return }
+                        if self.runner != nil { self.replaceRunner() } else { self.agentBroken = true; self.lostAgent() }
+                    }
+                } else if case .success(let s) = answer {
                     hubQueue.async {
                         self.healthFailures = 0
                         if s != self.size { self.size = s; Hub.shared.targetChanged() }
@@ -501,6 +538,17 @@ final class IPhoneTarget: Target {
         }
         t.resume()
         sizeTimer = t
+    }
+
+    /// The WDA that xcodebuild started lost its permission to drive the screen: stop that run, and
+    /// the normal "it exited" path starts a fresh one.
+    private func replaceRunner() {
+        guard let runner, runner.isRunning else { return }
+        Log.info("[\(record.name)] WDA lost its permission to drive the screen, starting it again")
+        agentBroken = true
+        retryDelay = 3
+        set("starting", "WDA 失效了，正在重新启动它…")
+        runner.terminate()
     }
 
     private func runnerExited(code: Int32) {
