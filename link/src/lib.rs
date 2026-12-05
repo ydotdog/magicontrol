@@ -19,8 +19,12 @@ use iroh::{Endpoint, EndpointId, SecretKey};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Runtime;
+use tokio::sync::Semaphore;
 
 const ALPN: &[u8] = b"magicontrol/tunnel/1";
+/// The host serves a handful of phones and AI clients; anything past this is not one of them.
+const MAX_CONNECTIONS: usize = 32;
+const MAX_STREAMS: usize = 32;
 
 fn rt() -> &'static Runtime {
     static RT: OnceLock<Runtime> = OnceLock::new();
@@ -101,11 +105,21 @@ pub extern "C" fn ml_host_start(key: *const u8, port: u16, out_id: *mut c_char, 
     let _ = HOST.set(ep.clone());
     write_c(&ep.id().to_string(), out_id, cap);
     rt().spawn(async move {
+        let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
         while let Some(incoming) = ep.accept().await {
+            let Ok(slot) = connections.clone().try_acquire_owned() else {
+                incoming.refuse();
+                continue;
+            };
             tokio::spawn(async move {
+                let _slot = slot;
                 let Ok(conn) = incoming.await else { return };
+                let streams = Arc::new(Semaphore::new(MAX_STREAMS));
                 while let Ok((send, recv)) = conn.accept_bi().await {
+                    // Over the limit: dropping both halves resets the stream.
+                    let Ok(stream) = streams.clone().try_acquire_owned() else { continue };
                     tokio::spawn(async move {
+                        let _stream = stream;
                         if let Ok(tcp) = TcpStream::connect(("127.0.0.1", port)).await {
                             pipe(send, recv, tcp).await;
                         }

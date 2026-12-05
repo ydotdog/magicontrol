@@ -1,6 +1,7 @@
 import Foundation
 import UIKit
 import Combine
+import Security
 
 struct SavedHost: Codable, Identifiable, Equatable {
     var id: UUID
@@ -512,6 +513,33 @@ func withTimeout<T>(seconds: Double, _ op: @escaping () async throws -> T) async
     }
 }
 
+/// The saved Macs, pairing codes included, kept in the Keychain: not in backups, not on other devices.
+enum HostVault {
+    private static let base: [String: Any] = [
+        kSecClass as String: kSecClassGenericPassword,
+        kSecAttrService as String: "magicontrol.hosts",
+        kSecAttrAccount as String: "savedHosts.v1",
+    ]
+
+    static func load() -> Data? {
+        var q = base
+        q[kSecReturnData as String] = true
+        var out: CFTypeRef?
+        return SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess ? out as? Data : nil
+    }
+
+    static func save(_ data: Data) -> Bool {
+        // After first unlock: the app reconnects in the background while the phone is locked.
+        let attrs: [String: Any] = [kSecValueData as String: data,
+                                    kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly]
+        let status = SecItemUpdate(base as CFDictionary, attrs as CFDictionary)
+        if status == errSecItemNotFound {
+            return SecItemAdd(base.merging(attrs) { $1 } as CFDictionary, nil) == errSecSuccess
+        }
+        return status == errSecSuccess
+    }
+}
+
 /// Owns all saved hosts and their connections.
 @MainActor
 final class AppStore: ObservableObject {
@@ -522,15 +550,26 @@ final class AppStore: ObservableObject {
     private let key = "savedHosts.v1"
 
     init() {
-        if let data = UserDefaults.standard.data(forKey: key),
-           let h = try? JSONDecoder().decode([SavedHost].self, from: data) {
+        if let data = HostVault.load(), let h = try? JSONDecoder().decode([SavedHost].self, from: data) {
             hosts = h
+            UserDefaults.standard.removeObject(forKey: key)
+        } else if let data = UserDefaults.standard.data(forKey: key),
+                  let h = try? JSONDecoder().decode([SavedHost].self, from: data) {
+            // An earlier version kept the pairing codes in the app's preferences: move them over.
+            hosts = h
+            persist()
         }
         for h in hosts { makeConnection(h) }
     }
 
     private func persist() {
-        if let d = try? JSONEncoder().encode(hosts) { UserDefaults.standard.set(d, forKey: key) }
+        guard let d = try? JSONEncoder().encode(hosts) else { return }
+        if HostVault.save(d) {
+            UserDefaults.standard.removeObject(forKey: key)
+        } else {
+            // Better a pairing kept the old way than one lost.
+            UserDefaults.standard.set(d, forKey: key)
+        }
     }
 
     private func makeConnection(_ h: SavedHost) {

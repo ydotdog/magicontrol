@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::extract::{Query, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Form, Router};
@@ -371,8 +371,27 @@ fn back(redirect: &str, pairs: &[(&str, &str)]) -> Response {
     (StatusCode::SEE_OTHER, [(header::LOCATION, u.to_string()), (header::CACHE_CONTROL, "no-store".to_string())]).into_response()
 }
 
-async fn authorize(State(app): State<Arc<App>>, Form(p): Form<HashMap<String, String>>) -> Response {
+/// Was this form sent by our own sign-in page? Browsers name the sending site on every cross-site
+/// POST, so another site cannot burn the passphrase attempts and lock the owner out.
+fn own_form(public: &str, h: &HeaderMap) -> bool {
+    let text = |k: &str| h.get(k).and_then(|v| v.to_str().ok());
+    if matches!(text("sec-fetch-site"), Some(s) if s != "same-origin" && s != "none") {
+        return false;
+    }
+    match text("origin") {
+        None => true,
+        Some(origin) => match (Url::parse(origin), Url::parse(public)) {
+            (Ok(a), Ok(b)) => a.origin() == b.origin(),
+            _ => false,
+        },
+    }
+}
+
+async fn authorize(State(app): State<Arc<App>>, headers: HeaderMap, Form(p): Form<HashMap<String, String>>) -> Response {
     let Some(o) = &app.oauth else { return StatusCode::NOT_FOUND.into_response() };
+    if !own_form(&o.public, &headers) {
+        return problem("This sign-in form was sent from another site. Open the sign-in page again.");
+    }
     let (client, redirect) = match o.request(&p).await {
         Ok(v) => v,
         Err(e) => return problem(&e),
@@ -540,6 +559,24 @@ pub fn routes() -> Router<Arc<App>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sign_in_form_from_another_site_is_refused() {
+        let with = |pairs: &[(&'static str, &'static str)]| {
+            let mut h = HeaderMap::new();
+            for (k, v) in pairs {
+                h.insert(*k, v.parse().unwrap());
+            }
+            h
+        };
+        let public = "https://gate.example";
+        assert!(own_form(public, &with(&[])));
+        assert!(own_form(public, &with(&[("origin", "https://gate.example"), ("sec-fetch-site", "same-origin")])));
+        assert!(!own_form(public, &with(&[("origin", "https://evil.example")])));
+        assert!(!own_form(public, &with(&[("origin", "null")])));
+        assert!(!own_form(public, &with(&[("origin", "https://gate.example"), ("sec-fetch-site", "cross-site")])));
+        assert!(!own_form(public, &with(&[("origin", "http://gate.example")])));
+    }
 
     #[test]
     fn existing_invalid_store_is_preserved() {

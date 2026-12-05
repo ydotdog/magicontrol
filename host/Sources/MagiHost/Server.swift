@@ -83,6 +83,9 @@ final class ClientSession {
         }
     }
 
+    private var authWaiting = false
+    private var authDelayed = false
+
     init(conn: NWConnection, token: String) {
         self.conn = conn
         self.token = token
@@ -163,9 +166,27 @@ final class ClientSession {
         guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let type = obj["t"] as? String else { return }
         if !authed {
+            if authWaiting { return }
+            if !authDelayed {
+                let delay = AuthThrottle.delay
+                if delay > 0 {
+                    guard AuthThrottle.waiting < AuthThrottle.maxWaiting else { close(); return }
+                    authWaiting = true
+                    AuthThrottle.hold()
+                    hubQueue.asyncAfter(deadline: .now() + delay) {
+                        AuthThrottle.release()
+                        self.authWaiting = false
+                        self.authDelayed = true
+                        if !self.closed { self.handle(data) }
+                    }
+                    return
+                }
+            }
             let given = (type == "hello" ? obj["token"] as? String : nil) ?? ""
-            if given != token { grant = Grants.find(token: given) }
-            guard type == "hello", given == token || grant != nil else {
+            let owner = sameSecret(token, given)
+            if !owner { grant = Grants.find(token: given) }
+            guard type == "hello", owner || grant != nil else {
+                AuthThrottle.failed()
                 sendJSON(["t": "error", "code": "auth", "msg": "配对码不正确，请重新扫码配对"])
                 hubQueue.asyncAfter(deadline: .now() + 0.5) { self.close() }
                 return

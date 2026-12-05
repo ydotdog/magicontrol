@@ -19,6 +19,34 @@ struct ClientGrant: Codable, Equatable {
     func sees(_ target: String) -> Bool { devices?.contains(target) ?? true }
 }
 
+/// Compares two secrets without stopping at the first difference.
+func sameSecret(_ a: String, _ b: String) -> Bool {
+    let x = Array(a.utf8), y = Array(b.utf8)
+    var diff = UInt8(x.count == y.count ? 0 : 1)
+    for i in 0..<y.count { diff |= y[i] ^ (x.isEmpty ? 0xFF : x[i % x.count]) }
+    return diff == 0
+}
+
+/// Slows guessing down: after a burst of wrong pairing codes every new attempt waits, and only a
+/// few may wait at once. A right code still gets in, so nobody can lock the owner out. (hubQueue)
+enum AuthThrottle {
+    private static var failures: [Date] = []
+    private(set) static var waiting = 0
+    static let maxWaiting = 8
+
+    static var delay: TimeInterval {
+        let cutoff = Date().addingTimeInterval(-60)
+        failures.removeAll { $0 < cutoff }
+        return failures.count >= 10 ? 2 : 0
+    }
+    static func failed() {
+        failures.append(Date())
+        if failures.count == 10 { Log.info("many wrong pairing codes in a minute: slowing sign-in down") }
+    }
+    static func hold() { waiting += 1 }
+    static func release() { waiting -= 1 }
+}
+
 enum Grants {
     private static let url = HostConfig.dir.appendingPathComponent("clients.json")
     private static let lock = NSLock()
@@ -50,7 +78,8 @@ enum Grants {
 
     static func find(token: String) -> ClientGrant? {
         guard !token.isEmpty else { return nil }
-        return all.first { $0.token == token }
+        // Every grant is compared, each in constant time: the answer does not leak through timing.
+        return all.reduce(nil) { found, g in sameSecret(g.token, token) ? g : found }
     }
 
     static func find(id: String) -> ClientGrant? { all.first { $0.id == id } }
